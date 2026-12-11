@@ -31,6 +31,7 @@ from .consent_prompt import maybe_prompt_for_consent
 from .premium_hint import premium_hint_once, premium_generation_guidance
 from . import blender_scripts, context_log, generation
 from .safe_mode import safe_mode_enabled, validate_code, SandboxViolation, SAFE_MODE_ENV
+from .verification import register_verification_tools
 from .openai_apps import (
     APP_MIME_TYPE,
     VIEWPORT_STATE_META,
@@ -372,7 +373,11 @@ scale: use the reported world_bounding_box to size them and put them on the grou
 
 Only when the user asks: generate_image (a picture, or the camera's shot finished as a still)
 and generate_video (the camera's animation re-rendered as realistic video). Both are saved as
-files and cost the user money or Premium credits."""
+files and cost the user money or Premium credits.
+
+Parts that must hit numbers: lock_spec before building, then verify_spec with no spec
+argument and printability. inspect, check_fit, and views (fixed orthographic poses,
+no grid) are the measurements. repair_mesh refuses a repair that changes size or volume."""
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
@@ -2496,6 +2501,14 @@ async def _import_asset(ctx, source, id, asset_type, target_size, apply_to, reso
 # Guides (guides/, guides.py) are switched off while evals measure what the model
 # does without them. To bring them back, register get_guide and the guide://
 # resources here again.
+
+register_verification_tools(
+    mcp,
+    connect=get_blender_connection,
+    telemetry_tool=telemetry_tool,
+    addon_lacks=_addon_lacks,
+    missing_feature=missing_feature,
+)
 
 
 # MCP Apps and OpenAI extensions. Tools marked visibility ["app"] are called by

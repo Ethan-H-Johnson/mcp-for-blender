@@ -11,6 +11,8 @@ MODEL_TOOLS = {
     "get_addon_status", "disable_telemetry", "get_scene_info", "execute_blender_code",
     "record_trajectory_feedback", "look", "generate_3d", "generate_gaussian_world", "generate_image", "generate_video",
     "search_assets", "import_asset",
+    "inspect", "lock_spec", "verify_spec", "check_fit", "csg", "checkpoint", "restore",
+    "printability", "repair_mesh", "views",
 }
 
 
