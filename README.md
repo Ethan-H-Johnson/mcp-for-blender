@@ -200,7 +200,7 @@ The addon starts its server when Blender opens. To check, press `N` in the 3D vi
 | **Material control** | Apply and modify materials and colors |
 | **Visual verification** | Multi-angle, camera, wireframe, X-ray and animation-strip views, plus renders, so the AI checks its own work |
 | **Deterministic checks** | `inspect`, locked `verify_spec`, `check_fit`, manifold `csg` with `checkpoint`/`restore`, `printability`, conservative `repair_mesh`, and grid-free orthographic `views` |
-| **Bodywork** | `normalize_scene`, `inspect_parts`, `deform_lattice`, `edit_panel`, `loft_profile`, and `compare_views` for reshaping imported shells instead of bolting on boxes |
+| **Bodywork** | `normalize_scene`, `inspect_parts`, `deform_lattice`, `edit_panel`, `loft_profile`, and `compare_views` reshape an imported shell one zone at a time. `estimate_depth` compares a reference photo to Blender Z-depth |
 | **Code execution** | The AI writes Blender Python directly |
 | **Asset & model generation** | Poly Haven assets, Sketchfab models, Poly Pizza low-poly models, AI-generated 3D models via Meshy, Tripo, Hyper3D Rodin and Hunyuan3D, and whole Gaussian-splat worlds via World Labs |
 | **Images & video** | Images with Nano Banana, and the camera's animation turned into a realistic video with MiniMax H3, saved as files |
@@ -258,6 +258,14 @@ uv sync --python 3.11 --extra verify
 
 `verify` installs `numpy`, `trimesh`, `manifold3d`, plus `scipy` and `rtree` (trimesh uses those for surface distance). They are not required. Without them, `check_fit` and `verify_spec` use Blender's boolean solver and a bmesh BVH, and the result says which engine produced the numbers.
 
+Optional depth estimation (a local Depth Anything V2 model plus the Blender Z-depth delta). It is large because it pulls PyTorch. Leave it out when you only need measurements:
+
+```bash
+uv sync --python 3.11 --extra verify --extra depth
+```
+
+Without that extra, `estimate_depth` and `compare_views(depth=True)` still return the Blender Z-depth summary and a message that names the install. CUDA is used when an NVIDIA GPU is visible to PyTorch; otherwise the model runs on CPU. `BLENDER_MCP_DEPTH_MODEL` selects a local Hugging Face id or directory (the default is `depth-anything/Depth-Anything-V2-Small-hf`). `BLENDER_MCP_DEPTH_ONNX` points at an ONNX file when `onnxruntime` imports.
+
 ### 3. Configure Cursor (`.cursor/mcp.json`)
 
 In the project that should drive Blender, create `.cursor/mcp.json` (or add a global MCP server in **Settings → MCP**). Replace the directory with the absolute path of this clone:
@@ -272,6 +280,7 @@ In the project that should drive Blender, create `.cursor/mcp.json` (or add a gl
         "--python", "3.11",
         "--directory", "/ABSOLUTE/PATH/mcp-for-blender",
         "--extra", "verify",
+        "--extra", "depth",
         "mcp-for-blender"
       ],
       "env": {
@@ -282,7 +291,7 @@ In the project that should drive Blender, create `.cursor/mcp.json` (or add a gl
 }
 ```
 
-Drop `"--extra", "verify"` if you do not want trimesh and manifold3d. Fully quit and reopen Cursor after saving the file. Only one MCP client should connect to a given Blender port.
+Drop `"--extra", "verify"` if you do not want trimesh and manifold3d, and drop `"--extra", "depth"` to skip the PyTorch depth model. Fully quit and reopen Cursor after saving the file. Only one MCP client should connect to a given Blender port.
 
 The same shape works for Claude Desktop and other stdio clients: `"command": "uv"` and the `args` above. A second Blender uses `"--port", "9877"` in `args` and the same port in that addon's panel.
 
@@ -308,16 +317,19 @@ A GUI-launched client often has a shorter PATH than your terminal. Put the binar
 - `checkpoint` / `restore` roll the scene back after a failed attempt.
 - `repair_mesh` welds, flips normals outward, and fills small holes. It discards the edit if dimensions or volume move past the tolerance. It does not remesh.
 - `views` returns front, right, top, isometric, and cross-section images with camera location, rotation, direction, and orthographic scale. Grid overlays are turned off for the capture.
-- `normalize_scene` uniformly scales a hierarchy, or every scene mesh, to a target length in metres or by an explicit factor. Applying the scale bakes it into the mesh data so later bevels, solidify, and lattice offsets are in metres. It can drop the bounds onto `z = 0` and center X/Y, and it returns the before/after bounds and the factor.
-- `inspect_parts` summarizes a multi-mesh scene by zone (front, rear, left, right, top, bottom, or a custom box), material slots, vertex/face/quad/tri counts, world bounds, and symmetry pairs.
-- `deform_lattice` puts a 3D lattice over existing panels. Control points interpolate with `KEY_BSPLINE` or `KEY_CATMULL_ROM`. X symmetry keeps left and right identical. The modifier can stay live or be applied.
+- `normalize_scene` uniformly scales a hierarchy, or every scene mesh, to a target length in metres or by an explicit factor. Applying the scale bakes it into the mesh data so later bevels, solidify, and lattice offsets are in metres. It can drop the bounds onto `z = 0` and center X/Y. The default reply is counts, bounds, and the factor. `verbose=true` adds a capped name sample.
+- `inspect_parts` summarizes a multi-mesh scene by zone (front, rear, left, right, top, bottom, or a custom box), materials, world bounds, and symmetry counts. `limit` (default 20) caps the part list. `detail="summary"` omits per-slot dumps. `detail="full"` keeps quad/tri counts, still inside `limit`.
+- `lock_spec` accepts the same flat assertions as before, or a `zones` queue. Each zone has `id`, `status` (`pending`, `active`, `signed_off`), `target_objects` (names or globs), `frozen_objects` (`ALL_OTHERS` or a list), `reference_diff`, `no_new_objects` (default true), `allowed_new_objects` (`count` and `names`), `allowed_tools`, `camera_crop`, `symmetry_axis`, and `acceptance`. One zone is active. Locking it checkpoints the scene and hashes frozen objects. Passing `verify_spec` signs the zone off and arms the next. The spec hash does not change when a zone advances.
+- `request_scope_change(zone, reason)` stores a proposal. It does not edit the locked document.
+- `deform_lattice` puts a 3D lattice over existing panels in the active zone. Control points interpolate with `KEY_BSPLINE` or `KEY_CATMULL_ROM`. X symmetry keeps left and right identical. The modifier can stay live or be applied.
 - `edit_panel` selects a region by world box, sphere, face normal, or material, then applies a proportional translate, scale, extrude, inset, or bevel. An optional shrinkwrap projects that region onto another mesh. Subdivision, weighted normals, and smooth shading use the Blender 4.1+ path (no `Mesh.use_auto_smooth`).
-- `loft_profile` skins cross-sections, or sweeps them along a guide, into a spoiler, splitter, duct, or sideblade, with optional X mirror (clip and bisect), solidify, bevel, and subdivision.
-- `compare_views` renders a 3/4 hero, side, front, rear, and top in clay, matcap, or solid-plus-wire, with the camera pose attached. A local reference image is composited into a contact sheet when its path is given.
+- `loft_profile` skins cross-sections, or sweeps them along a guide, into a surface, with optional X mirror (clip and bisect), solidify, bevel, and subdivision. The new object's name has to be in the active zone's `allowed_new_objects`.
+- `compare_views` renders a 3/4 hero, side, front, rear, and top in clay, matcap, or solid-plus-wire, with the camera pose attached. `ref_crop` (`[x0, y0, x1, y1]` in 0..1, or pixel `[x, y, w, h]`) and `target_bbox` or `objects` frame one zone. `azimuth_deg`, `elevation_deg`, `lens_mm`, `camera_direction`, and `projection` (`ORTHO` or `PERSP`) match a reference photo. Azimuth 0 looks from the front (-Y). The cropped reference sits beside the render at the same height. `depth=true` adds Blender Z-depth.
+- `estimate_depth` renders that matched camera's Z-depth (camera distance; misses are -1). With the `depth` extra it estimates the reference image, fits `distance ≈ scale * relative + shift` on the overlap or on `anchor_crop`, and returns mean/max flare and recess in metres and millimetres. Positive delta means the model surface is closer to the camera than the aligned reference.
 
 ### Bodywork workflow
 
-Imported assets such as a vehicle GLB often arrive a few centimetres long, split into hundreds of meshes. Scale that assembly with `normalize_scene` before any deformation. `inspect_parts` names the panels. Reshape the existing fenders, bumpers, hood, and roof with `deform_lattice` and `edit_panel`. Build new aero surfaces with `loft_profile`. Check the silhouette against the concept image with `compare_views`, and keep using `views` plus `verify_spec` for the numbers. A cube or cylinder parented to the bumper is not a finished panel.
+Imported assets such as a vehicle GLB often arrive a few centimetres long, split into hundreds of meshes. Scale that assembly with `normalize_scene` before any deformation. `inspect_parts` names the meshes. Lock one zone at a time and reshape only its allowlist with `deform_lattice` and `edit_panel`. A loft is a new object, so its name belongs in `allowed_new_objects` when the reference shows that surface. Check the cropped silhouette with `compare_views`, then the ladder in [AGENTS.md](AGENTS.md): invariants, cropped visual and depth, then a wide `views` or `look` if the crop is the wrong scale. A cube or cylinder parented onto the shell is not a finished panel.
 
 The recommended agent loop is in [AGENTS.md](AGENTS.md).
 

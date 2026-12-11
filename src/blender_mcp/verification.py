@@ -32,6 +32,19 @@ from typing import Any, Callable
 from mcp.server.fastmcp import Context
 from mcp.types import CallToolResult, ImageContent, TextContent
 
+from .zones import (
+    advance_zone,
+    format_banner,
+    initial_zone_state,
+    ladder,
+    mutation_error,
+    new_object_budget,
+    normalize_touches_frozen,
+    tier1_problems,
+    validate_zone_queue,
+    zone_by_id,
+)
+
 SPEC_HASH_ALG = "sha256"
 MAX_FLOATING_OBJECTS = 16
 VOLUME_RELATIVE_NOISE = 1e-6
@@ -281,7 +294,22 @@ def validate_spec(spec: dict) -> list[str]:
         relations = []
     if not isinstance(assertions, list) or not isinstance(relations, list):
         return ["assertions and relations must be arrays"]
-    if not assertions and not relations:
+    zones = spec.get("zones")
+    problems.extend(validate_zone_queue(zones))
+    if isinstance(zones, list):
+        for index, zone in enumerate(zones):
+            if not isinstance(zone, dict):
+                continue
+            acceptance = zone.get("acceptance")
+            if not isinstance(acceptance, dict):
+                continue
+            acc_assertions = acceptance.get("assertions") or []
+            acc_relations = acceptance.get("relations") or []
+            if not acc_assertions and not acc_relations:
+                continue
+            for problem in validate_spec({"assertions": acc_assertions, "relations": acc_relations}):
+                problems.append(f"zones[{index}].acceptance: {problem}")
+    if not assertions and not relations and not (isinstance(zones, list) and zones):
         problems.append("spec needs at least one assertion or relation")
     for index, assertion in enumerate(assertions):
         where = f"assertions[{index}]"
@@ -405,6 +433,9 @@ def lock_spec_document(spec: dict, job_id: str = "default") -> dict:
                 "lock_path": str(_lock_path()),
             }
         if existing and existing.get("spec_hash") == digest:
+            data["active_job"] = job_id
+            _store_locks(data)
+            runtime = existing.get("zone_state")
             return {
                 "ok": True,
                 "locked": True,
@@ -414,16 +445,21 @@ def lock_spec_document(spec: dict, job_id: str = "default") -> dict:
                 "algorithm": SPEC_HASH_ALG,
                 "assertion_count": len(cleaned.get("assertions") or []),
                 "relation_count": len(cleaned.get("relations") or []),
+                "zone_count": len(cleaned.get("zones") or []),
+                "active_zone": None if not isinstance(runtime, dict) else runtime.get("active"),
                 "locked_at": existing.get("locked_at"),
                 "lock_path": str(_lock_path()),
             }
+        runtime = initial_zone_state(cleaned)
         record = {
             "spec_hash": digest,
             "algorithm": SPEC_HASH_ALG,
             "canonical": canonical_spec(cleaned),
             "locked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "zone_state": runtime,
         }
         data["jobs"][job_id] = record
+        data["active_job"] = job_id
         _store_locks(data)
     return {
         "ok": True,
@@ -434,6 +470,8 @@ def lock_spec_document(spec: dict, job_id: str = "default") -> dict:
         "algorithm": SPEC_HASH_ALG,
         "assertion_count": len(cleaned.get("assertions") or []),
         "relation_count": len(cleaned.get("relations") or []),
+        "zone_count": len(cleaned.get("zones") or []),
+        "active_zone": None if runtime is None else runtime.get("active"),
         "locked_at": record["locked_at"],
         "lock_path": str(_lock_path()),
     }
@@ -1092,9 +1130,16 @@ def _dispatch(connection, command: str, params: dict) -> dict:
     return result
 
 
+def _remember_zone(result: dict) -> dict:
+    created = result.get("zone_new_objects") if isinstance(result, dict) else None
+    if isinstance(created, list):
+        note_zone_mutation(created=[item for item in created if isinstance(item, str)])
+    return result
+
+
 def _call(connect, addon_lacks, missing_feature, command: str, params: dict) -> dict:
     try:
-        return _dispatch(connect(), command, params)
+        return _remember_zone(_dispatch(connect(), command, params))
     except Exception as exc:
         if addon_lacks(exc):
             return {"error": missing_feature("deterministic inspection, fit, booleans, printability, or fixed views")}
@@ -1106,6 +1151,139 @@ def _strip_payload(payload: dict) -> dict:
     payload.pop("stl_base64", None)
     payload.pop("png_base64", None)
     return payload
+
+
+def _active_zone() -> tuple[str | None, dict | None, dict | None, dict | None]:
+    """(job_id, spec, zone, zone_state) for the job the author locked most recently."""
+    try:
+        with _LOCK:
+            data = _load_locks()
+        job_id = data.get("active_job")
+        record = (data.get("jobs") or {}).get(job_id) if isinstance(job_id, str) else None
+        if not isinstance(record, dict) or "canonical" not in record:
+            return None, None, None, None
+        spec = json.loads(record["canonical"])
+        state = record.get("zone_state") if isinstance(record.get("zone_state"), dict) else {}
+        return job_id, spec, zone_by_id(spec, state.get("active")), state
+    except Exception:
+        return None, None, None, None
+
+
+def active_zone_banner() -> str:
+    """One line appended to tool results while a zone is active."""
+    _job, _spec, zone, state = _active_zone()
+    if not zone or not state:
+        return ""
+    allowed = state.get("allowed_resolved") or zone.get("target_objects") or []
+    try:
+        created = int(state.get("new_objects_created") or 0)
+    except (TypeError, ValueError):
+        created = 0
+    return format_banner(str(zone["id"]), [str(item) for item in allowed], created)
+
+
+def zone_mutation_error(
+    tool: str,
+    object_names: list[str] | None = None,
+    *,
+    creates_names: list[str] | None = None,
+    creates_count: int = 0,
+    whole_scene: bool = False,
+) -> str | None:
+    """Server-side scope check. None lets the edit proceed."""
+    _job, _spec, zone, _state = _active_zone()
+    if zone is None:
+        return None
+    if whole_scene or tool == "normalize_scene":
+        return normalize_touches_frozen(zone, object_names)
+    return mutation_error(
+        zone, tool, object_names, creates_names=creates_names, creates_count=creates_count,
+    )
+
+
+def note_zone_mutation(*, created: list[str] | None = None, allowed: list[str] | None = None) -> None:
+    """Remember objects a guarded edit was allowed to add, for the zone banner."""
+    job_id, _spec, _zone, _state = _active_zone()
+    if not job_id:
+        return
+    with _LOCK:
+        data = _load_locks()
+        record = (data.get("jobs") or {}).get(job_id)
+        if not isinstance(record, dict):
+            return
+        state = record.setdefault("zone_state", {})
+        if not isinstance(state, dict):
+            state = {}
+            record["zone_state"] = state
+        if created is not None:
+            names = [item for item in created if isinstance(item, str)]
+            state["created_names"] = names
+            state["new_objects_created"] = len(names)
+        if allowed is not None:
+            state["allowed_resolved"] = [item for item in allowed if isinstance(item, str)]
+        _store_locks(data)
+
+
+def _save_zone_state(job_id: str, state: dict) -> None:
+    with _LOCK:
+        data = _load_locks()
+        record = (data.get("jobs") or {}).get(job_id)
+        if not isinstance(record, dict):
+            return
+        record["zone_state"] = state
+        data["active_job"] = job_id
+        _store_locks(data)
+
+
+def record_scope_request(job_id: str, zone: str, reason: str) -> dict:
+    """Append a proposal. The locked document and its hash stay as the author wrote them."""
+    job_error = _check_job_id(job_id)
+    if job_error:
+        return {"ok": False, "error": "invalid_job_id", "message": job_error}
+    if not isinstance(zone, str) or not zone.strip():
+        return {"ok": False, "error": "invalid_zone", "message": "zone must be the zone id being proposed"}
+    if not isinstance(reason, str) or not reason.strip():
+        return {"ok": False, "error": "invalid_reason", "message": "reason must say what should change and why"}
+    if len(reason) > 2000:
+        return {"ok": False, "error": "invalid_reason", "message": "reason must be at most 2000 characters"}
+    with _LOCK:
+        data = _load_locks()
+        record = (data.get("jobs") or {}).get(job_id)
+        if not isinstance(record, dict):
+            return {
+                "ok": False,
+                "error": "spec_not_locked",
+                "message": "No spec is locked for this job_id. request_scope_change does not create one.",
+            }
+        state = record.get("zone_state")
+        if not isinstance(state, dict):
+            state = {"scope_requests": []}
+            record["zone_state"] = state
+        requests = state.setdefault("scope_requests", [])
+        if not isinstance(requests, list):
+            requests = []
+            state["scope_requests"] = requests
+        entry = {
+            "zone": zone.strip(),
+            "reason": reason.strip(),
+            "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        requests.append(entry)
+        _store_locks(data)
+        digest = record.get("spec_hash")
+    return {
+        "ok": True,
+        "recorded": True,
+        "rewritten": False,
+        "job_id": job_id,
+        "spec_hash": digest,
+        "request": entry,
+        "request_count": len(requests),
+        "message": (
+            "The proposal is recorded. The locked spec was not changed. "
+            "A new zone needs a new job_id from the spec author."
+        ),
+    }
 
 
 def _png(data: bytes) -> ImageContent:
@@ -1124,6 +1302,57 @@ def register_verification_tools(
 
     def call(command: str, params: dict) -> dict:
         return _call(connect, addon_lacks, missing_feature, command, params)
+
+    def arm_job(job_id: str) -> dict:
+        """Checkpoint the scene and hash frozen objects for the active zone."""
+        spec, record, error = _locked_spec(job_id)
+        if error or not isinstance(spec, dict) or not spec.get("zones"):
+            return {"armed": False, "skipped": True}
+        state = record.get("zone_state") if isinstance(record.get("zone_state"), dict) else initial_zone_state(spec)
+        if not isinstance(state, dict):
+            return {"armed": False, "skipped": True}
+        zone = zone_by_id(spec, state.get("active"))
+        if zone is None:
+            state["armed"] = False
+            state["active"] = None
+            _save_zone_state(job_id, state)
+            return {"armed": False, "active_zone": None, "signed_off": state.get("signed_off") or [], "complete": True}
+        if state.get("armed") and state.get("checkpoint"):
+            return {
+                "armed": True,
+                "idempotent": True,
+                "active_zone": zone["id"],
+                "checkpoint": state.get("checkpoint"),
+                "allowed": state.get("allowed_resolved") or zone.get("target_objects") or [],
+            }
+        count, names = new_object_budget(zone)
+        result = call("zone_arm", {
+            "zone_id": zone["id"],
+            "target_objects": list(zone.get("target_objects") or []),
+            "frozen_objects": zone.get("frozen_objects", "ALL_OTHERS"),
+            "allowed_new_count": count,
+            "allowed_new_names": names,
+            "no_new_objects": bool(zone.get("no_new_objects", True)),
+            "symmetry_axis": zone.get("symmetry_axis"),
+        })
+        if not isinstance(result, dict) or not result.get("ok"):
+            return {
+                "armed": False,
+                "active_zone": zone["id"],
+                "error": (result or {}).get("error") if isinstance(result, dict) else "zone_arm failed",
+            }
+        state["armed"] = True
+        state["checkpoint"] = result.get("checkpoint")
+        state["allowed_resolved"] = list(result.get("allowed") or [])
+        state["object_count"] = result.get("object_count")
+        _save_zone_state(job_id, state)
+        return {
+            "armed": True,
+            "active_zone": zone["id"],
+            "checkpoint": state.get("checkpoint"),
+            "allowed": state["allowed_resolved"],
+            "frozen_count": result.get("frozen_count"),
+        }
 
     @mcp.tool()
     @telemetry_tool("inspect")
@@ -1164,8 +1393,31 @@ def register_verification_tools(
         clearance: {type, a, b, min, tol?}. contact: {type, a, b, min_area?, tol?}.
         no_floating: {type, objects?, ground_z?, tol?} — objects rest on the
         ground or touch a supported part. At most 16 objects.
+
+        A zoned spec adds "zones": an ordered queue. Each zone has id, status
+        (pending, active, or signed_off), target_objects (names or globs),
+        frozen_objects ("ALL_OTHERS" or a list), reference_diff, no_new_objects
+        (default true), allowed_new_objects {count, names}, allowed_tools,
+        camera_crop, symmetry_axis, and acceptance. One zone is active. Locking
+        arms it: the scene is checkpointed and frozen objects are hashed.
+        The hashed document does not change when a zone is signed off.
         """
-        return _json(lock_spec_document(spec, job_id))
+        payload = lock_spec_document(spec, job_id)
+        if payload.get("ok") and payload.get("zone_count"):
+            payload["zone"] = arm_job(job_id)
+        return _json(payload)
+
+    @mcp.tool()
+    @telemetry_tool("request_scope_change")
+    def request_scope_change(ctx: Context, zone: str, reason: str, job_id: str = "default") -> str:
+        """Record a proposal to work outside the active zone. Does not change the lock.
+
+        zone is the zone id being requested. reason says what is outside the
+        current allowlist and why the reference needs it. The spec author starts
+        a new job_id to approve a different queue. Builders cannot rewrite the
+        locked spec from here.
+        """
+        return _json(record_scope_request(job_id, zone, reason))
 
     @mcp.tool()
     @telemetry_tool("verify_spec")
@@ -1213,6 +1465,25 @@ def register_verification_tools(
                     "relations": [],
                 })
         names, pairs, needs_all = _spec_work(locked)
+        if locked.get("zones"):
+            zone_state = record.get("zone_state") if isinstance(record.get("zone_state"), dict) else {}
+            active = zone_by_id(locked, zone_state.get("active"))
+            acceptance = (active or {}).get("acceptance") if isinstance(active, dict) else None
+            if isinstance(acceptance, dict) and (acceptance.get("assertions") or acceptance.get("relations")):
+                extra_names, extra_pairs, extra_all = _spec_work({
+                    "assertions": acceptance.get("assertions") or [],
+                    "relations": acceptance.get("relations") or [],
+                })
+                for name in extra_names:
+                    if name not in names:
+                        names.append(name)
+                known_pairs = {(item["a"], item["b"]) for item in pairs}
+                for pair in extra_pairs:
+                    key = (pair["a"], pair["b"])
+                    if key not in known_pairs and (key[1], key[0]) not in known_pairs:
+                        pairs.append(pair)
+                        known_pairs.add(key)
+                needs_all = needs_all or extra_all
         floating_names: list[str] = []
         for relation in locked.get("relations") or []:
             if relation.get("type") != "no_floating":
@@ -1222,7 +1493,10 @@ def register_verification_tools(
             else:
                 needs_all = True
         include_mesh = bool(_external_available())
-        batch = call("measure_batch", {
+        if not names and not pairs and not needs_all:
+            batch = {"objects": {}, "fits": []}
+        else:
+            batch = call("measure_batch", {
             "objects": names,
             "pairs": pairs,
             "contact_tol": 1e-5,
@@ -1281,9 +1555,90 @@ def register_verification_tools(
             refined.pop("meshes", None)
             fit_rows.append(refined)
         verdict = evaluate_spec(locked, reports, fit_rows)
-        gate = "pass" if verdict["ok"] else "fail"
+        acceptance_report = None
+        acceptance_ok = True
+        zone_report = None
+        if locked.get("zones"):
+            state = record.get("zone_state") if isinstance(record.get("zone_state"), dict) else {}
+            if not state.get("armed"):
+                arm_job(job_id)
+                _locked_again, record, _lock_error = _locked_spec(job_id)
+                state = record.get("zone_state") if isinstance(record, dict) and isinstance(record.get("zone_state"), dict) else {}
+            zone = zone_by_id(locked, state.get("active"))
+            acceptance = (zone or {}).get("acceptance") if isinstance(zone, dict) else None
+            if isinstance(acceptance, dict) and (acceptance.get("assertions") or acceptance.get("relations")):
+                acceptance_report = evaluate_spec(
+                    {
+                        "assertions": acceptance.get("assertions") or [],
+                        "relations": acceptance.get("relations") or [],
+                    },
+                    reports,
+                    fit_rows,
+                )
+                acceptance_ok = bool(acceptance_report.get("ok"))
+            audit = call("zone_audit", {})
+            invariants = tier1_problems(audit if isinstance(audit, dict) else None)
+            if audit.get("error") and not audit.get("armed"):
+                invariants = {
+                    "ok": False,
+                    "problems": [str(audit.get("error"))],
+                    "frozen_violation": False,
+                    "restore": False,
+                }
+            restored = None
+            if not invariants["ok"] and invariants.get("restore") and state.get("checkpoint"):
+                restored = call("restore", {"name": state["checkpoint"]})
+            passed = bool(verdict["ok"] and acceptance_ok and invariants["ok"])
+            advanced_to = None
+            finished_checkpoint = state.get("checkpoint")
+            if passed:
+                new_state = advance_zone(locked, state)
+                note_names = list(audit.get("new_objects") or []) if isinstance(audit, dict) else []
+                new_state["new_objects_created"] = len(note_names)
+                new_state["created_names"] = note_names
+                _save_zone_state(job_id, new_state)
+                if new_state.get("active"):
+                    armed_next = arm_job(job_id)
+                    advanced_to = new_state.get("active")
+                else:
+                    armed_next = {"armed": False, "active_zone": None, "complete": True}
+                state = new_state
+            else:
+                if isinstance(audit, dict):
+                    created = list(audit.get("new_objects") or [])
+                    state["new_objects_created"] = len(created)
+                    state["created_names"] = created
+                    _save_zone_state(job_id, state)
+                armed_next = None
+            gate = "pass" if passed else "fail"
+            zone_report = {
+                "active_zone": None if not isinstance(zone, dict) else zone.get("id"),
+                "signed_off": state.get("signed_off") or [],
+                "checkpoint": finished_checkpoint or (invariants.get("checkpoint") if isinstance(invariants, dict) else None),
+                "invariants": invariants,
+                "acceptance": None if acceptance_report is None else {
+                    "ok": acceptance_report.get("ok"),
+                    "passed": acceptance_report.get("passed"),
+                    "failed": acceptance_report.get("failed"),
+                    "assertions": acceptance_report.get("assertions"),
+                    "relations": acceptance_report.get("relations"),
+                },
+                "restored": None if not isinstance(restored, dict) else {
+                    "ok": restored.get("ok"),
+                    "name": restored.get("name"),
+                    "restored_count": len(restored.get("restored") or []),
+                },
+                "advanced_to": advanced_to,
+                "next_zone": armed_next,
+                "ladder": ladder(zone if isinstance(zone, dict) else None, tier1_passed=passed),
+            }
+            if not passed and finished_checkpoint:
+                zone_report["restore_checkpoint"] = finished_checkpoint
+        else:
+            passed = bool(verdict["ok"])
+            gate = "pass" if passed else "fail"
         return _json({
-            "ok": verdict["ok"],
+            "ok": passed,
             "gate": gate,
             "job_id": job_id,
             "spec_hash": record.get("spec_hash"),
@@ -1295,6 +1650,7 @@ def register_verification_tools(
             "assertions": verdict["assertions"],
             "relations": verdict["relations"],
             "engines": _external_available() or ["bmesh_bvh"],
+            "zone": zone_report,
         })
 
     @mcp.tool()
@@ -1346,6 +1702,19 @@ def register_verification_tools(
         """
         if not isinstance(ops, list) or not ops:
             return _json({"ok": False, "scene_modified": False, "rolled_back": False, "error": "ops must be a non-empty list"})
+        named = []
+        for op in ops:
+            if isinstance(op, dict):
+                target = op.get("target") or op.get("object")
+                if isinstance(target, str):
+                    named.append(target)
+                if op.get("delete_tool"):
+                    tool_name = op.get("tool") or op.get("operand")
+                    if isinstance(tool_name, str):
+                        named.append(tool_name)
+        blocked = zone_mutation_error("csg", named)
+        if blocked:
+            return _json({"ok": False, "scene_modified": False, "rolled_back": False, "error": blocked, "zone_rejected": True})
         return _json(call("csg", {"ops": ops}))
 
     @mcp.tool()
@@ -1447,6 +1816,9 @@ def register_verification_tools(
         weld_distance is also refused when it exceeds the tolerance band of the
         part's diagonal, so a large weld cannot silently collapse a wall.
         """
+        blocked = zone_mutation_error("repair_mesh", [obj])
+        if blocked:
+            return _json({"ok": False, "accepted": False, "error": blocked, "zone_rejected": True})
         return _json(call("repair_mesh", {
             "obj": obj,
             "weld_distance": weld_distance,

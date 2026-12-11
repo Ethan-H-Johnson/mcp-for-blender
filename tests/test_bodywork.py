@@ -162,6 +162,16 @@ def test_prepare_rejects_bad_bodywork_arguments():
     assert prepare_loft("Wing", [[[0, 0, 0]]], None, 0, None, None, False, 1, 0, 0, 2, True, True, False)[1]
     assert prepare_compare_views("hero", None, "clay", 768, "http://example.com/a.png", True)[1]
     assert prepare_compare_views("side", None, "clay", 768, "/tmp/ref.png", True)[0]["preset"] == "side"
+    matched, match_error = prepare_compare_views(
+        "front", None, "clay", 512, "/tmp/ref.png", True,
+        ref_crop=[0.1, 0.2, 0.6, 0.9], target_bbox=[[0, -1, 0], [1, 0, 0.4]],
+        azimuth_deg=20, elevation_deg=8, lens_mm=35, projection="PERSP", depth=True,
+    )
+    assert match_error is None
+    assert matched["ref_crop"]["mode"] == "normalized"
+    assert matched["projection"] == "PERSP"
+    assert matched["azimuth_deg"] == 20
+    assert prepare_compare_views("all", None, "clay", 512, None, True, depth=True)[1]
     assert prepare_inspect_parts(None, "custom", "-Y", None, None, "x", None, "center", 10)[1]
 
 
@@ -232,4 +242,4 @@ def test_bodywork_commands_are_registered_on_the_addon():
         "normalize_scene", "inspect_parts", "deform_lattice", "edit_panel", "loft_profile", "compare_views",
     ):
         assert f'"{command}"' in text
-    assert "ADDON_PROTOCOL_VERSION = 21" in text
+    assert "ADDON_PROTOCOL_VERSION = 22" in text

@@ -25,6 +25,9 @@ from bpy.props import IntProperty, BoolProperty
 import io
 from datetime import datetime
 import hashlib, hmac, base64
+import fnmatch
+import struct
+import array
 import os.path as osp
 from collections import deque
 from urllib.parse import quote, urlencode, urljoin, urlparse, urlunparse, parse_qsl
@@ -49,7 +52,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 21
+ADDON_PROTOCOL_VERSION = 22
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -2139,7 +2142,48 @@ def _geom_copy_modifiers(src, dst):
                 pass
 
 
+def _geom_capture_visibility(obj):
+    """The live object's visibility, captured before the snapshot is hidden."""
+    try:
+        hidden = bool(obj.hide_get())
+    except Exception:
+        hidden = bool(getattr(obj, "hide_viewport", False))
+    return {
+        "hide_viewport": bool(getattr(obj, "hide_viewport", False)),
+        "hide_render": bool(getattr(obj, "hide_render", False)),
+        "hide_get": hidden,
+        "display_type": str(getattr(obj, "display_type", "TEXTURED") or "TEXTURED"),
+    }
+
+
+def _geom_apply_visibility(obj, dup):
+    """Write the snapshotted visibility back. The duplicate itself stays hidden."""
+    if "mcp_hide_viewport" not in dup.keys():
+        # A snapshot from before visibility was stored was forced hidden.
+        # Copying its flags would hide the restored object, so leave it.
+        return
+    try:
+        obj.hide_viewport = bool(dup["mcp_hide_viewport"])
+    except Exception:
+        pass
+    try:
+        obj.hide_render = bool(dup["mcp_hide_render"])
+    except Exception:
+        pass
+    display = str(dup.get("mcp_display_type") or "")
+    if display:
+        try:
+            obj.display_type = display
+        except Exception:
+            pass
+    try:
+        obj.hide_set(bool(dup["mcp_hide_get"]))
+    except Exception:
+        pass
+
+
 def _geom_duplicate(obj, tag):
+    visibility = _geom_capture_visibility(obj)
     dup = obj.copy()
     if obj.data:
         try:
@@ -2150,8 +2194,16 @@ def _geom_duplicate(obj, tag):
     dup.name = f".mcp_ckpt_{digest}"
     dup["mcp_parent"] = obj.parent.name if obj.parent else ""
     dup["mcp_matrix"] = [float(value) for row in obj.matrix_world for value in row]
+    dup["mcp_hide_viewport"] = visibility["hide_viewport"]
+    dup["mcp_hide_render"] = visibility["hide_render"]
+    dup["mcp_hide_get"] = visibility["hide_get"]
+    dup["mcp_display_type"] = visibility["display_type"]
     dup.hide_viewport = True
     dup.hide_render = True
+    try:
+        dup.hide_set(True)
+    except Exception:
+        pass
     return dup
 
 
@@ -2168,11 +2220,7 @@ def _geom_restore_inplace(obj, dup):
         if old is not None and old.users == 0:
             bpy.data.meshes.remove(old)
     _geom_copy_modifiers(dup, obj)
-    for attr in ("hide_viewport", "hide_render", "display_type"):
-        try:
-            setattr(obj, attr, getattr(dup, attr))
-        except Exception:
-            pass
+    _geom_apply_visibility(obj, dup)
 
 
 def _geom_relink(dup, name):
@@ -2255,6 +2303,7 @@ def _geom_restore(server, name):
         obj = bpy.data.objects.get(orig)
         if obj is None:
             obj = _geom_relink(dup, orig)
+            _geom_apply_visibility(obj, dup)
         else:
             _geom_restore_inplace(obj, dup)
         live[orig] = (obj, dup)
@@ -2997,6 +3046,66 @@ def _geom_bound_points(objects, depsgraph):
     return points or [mathutils.Vector((0.0, 0.0, 0.0))]
 
 
+def _geom_window_matrix_fallback(data, width, height):
+    """Projection used only when neither Object nor Camera exposes calc_matrix_camera."""
+    near = max(float(getattr(data, "clip_start", 0.1) or 0.1), 1e-4)
+    far = max(float(getattr(data, "clip_end", 100.0) or 100.0), near + 1e-3)
+    aspect = float(width) / float(max(int(height), 1))
+    if getattr(data, "type", "PERSP") == "ORTHO":
+        scale = max(float(getattr(data, "ortho_scale", 1.0) or 1.0), 1e-6)
+        if aspect >= 1.0:
+            x_half = scale * 0.5
+            y_half = x_half / aspect
+        else:
+            y_half = scale * 0.5
+            x_half = y_half * aspect
+        return mathutils.Matrix((
+            (1.0 / x_half, 0.0, 0.0, 0.0),
+            (0.0, 1.0 / y_half, 0.0, 0.0),
+            (0.0, 0.0, -2.0 / (far - near), -(far + near) / (far - near)),
+            (0.0, 0.0, 0.0, 1.0),
+        ))
+    lens = max(float(getattr(data, "lens", 50.0) or 50.0), 1e-3)
+    sensor = max(float(getattr(data, "sensor_width", 36.0) or 36.0), 1e-3)
+    fov_x = 2.0 * math.atan(sensor / (2.0 * lens))
+    fx = 1.0 / max(math.tan(fov_x * 0.5), 1e-6)
+    fy = fx * aspect
+    return mathutils.Matrix((
+        (fx, 0.0, 0.0, 0.0),
+        (0.0, fy, 0.0, 0.0),
+        (0.0, 0.0, (far + near) / (near - far), (2.0 * far * near) / (near - far)),
+        (0.0, 0.0, -1.0, 0.0),
+    ))
+
+
+def _geom_window_matrix(camera, depsgraph, width, height):
+    """Camera window matrix on the object, which Blender 4.1+ and 5.x both provide.
+
+    Camera.calc_matrix_camera lived on the data-block and was removed in
+    Blender 5.0, so Blender 5.3 raises AttributeError if it is called there.
+    Object.calc_matrix_camera is the supported call. The data-block method
+    remains a fallback for a build that only has the older API.
+    """
+    data = getattr(camera, "data", None)
+    render = getattr(getattr(bpy.context, "scene", None), "render", None)
+    aspect_x = float(getattr(render, "pixel_aspect_x", 1.0) or 1.0) if render is not None else 1.0
+    aspect_y = float(getattr(render, "pixel_aspect_y", 1.0) or 1.0) if render is not None else 1.0
+    for owner in (camera, data):
+        fn = getattr(owner, "calc_matrix_camera", None)
+        if fn is None:
+            continue
+        try:
+            return fn(depsgraph, x=int(width), y=int(height), scale_x=aspect_x, scale_y=aspect_y)
+        except TypeError:
+            try:
+                return fn(depsgraph, x=int(width), y=int(height))
+            except Exception:
+                continue
+        except Exception:
+            continue
+    return _geom_window_matrix_fallback(data, width, height)
+
+
 def _geom_look_matrix(eye, target, up):
     backward = (eye - target)
     if backward.length < 1e-8:
@@ -3244,7 +3353,7 @@ def _geom_one_view(name, eye_dir, up_dir, section_axis, targets, depsgraph, spac
         camera_data.sensor_fit = "AUTO"
         deps = bpy.context.evaluated_depsgraph_get()
         view_matrix = camera.matrix_world.inverted()
-        window_matrix = camera_data.calc_matrix_camera(deps, x=size, y=size)
+        window_matrix = _geom_window_matrix(camera, deps, size, size)
         encoded = _geom_draw(space, region, view_matrix, window_matrix, size)
         rotation = camera.rotation_euler
         quaternion = camera.rotation_quaternion
@@ -4040,7 +4149,7 @@ def body_loft_rows(profiles, guide, resolution, profile_resolution, profile_spac
     return {"rows": rows, "closed": closed, "profile_space": "section"}, None
 
 
-def prepare_normalize(root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy):
+def prepare_normalize(root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy, verbose=False):
     root_name, error = _name(root, "root")
     if error:
         return None, error
@@ -4075,6 +4184,9 @@ def prepare_normalize(root, target_length_m, axis, scale_factor, apply_scale, gr
     center_xy, error = _bool(center_xy, "center_xy")
     if error:
         return None, error
+    verbose, error = _bool(verbose, "verbose")
+    if error:
+        return None, error
     return {
         "root": root_name,
         "target_length_m": target_length_m,
@@ -4083,10 +4195,11 @@ def prepare_normalize(root, target_length_m, axis, scale_factor, apply_scale, gr
         "apply_scale": apply_scale,
         "ground": ground,
         "center_xy": center_xy,
+        "verbose": verbose,
     }, None
 
 
-def prepare_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit):
+def prepare_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit, detail="summary"):
     root_name, error = _name(root, "root")
     if error:
         return None, error
@@ -4120,6 +4233,10 @@ def prepare_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry
         return None, "symmetry_origin must be center or world"
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 2000:
         return None, "limit must be an integer from 1 to 2000"
+    mode = detail if isinstance(detail, str) else ""
+    mode = mode.strip().lower() or "summary"
+    if mode not in ("summary", "full"):
+        return None, "detail must be summary or full"
     return {
         "root": root_name,
         "zone": zone_name,
@@ -4130,6 +4247,7 @@ def prepare_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry
         "symmetry_tol": symmetry_tol,
         "symmetry_origin": origin,
         "limit": limit,
+        "detail": mode,
     }, None
 
 
@@ -4513,11 +4631,196 @@ def prepare_loft(name, profiles, guide, resolution, profile_resolution, profile_
     }, None
 
 
-def prepare_compare_views(preset, obj, shading, max_size, reference_image, hide_lattices):
+def parse_ref_crop(value):
+    """Normalized [x0, y0, x1, y1] in 0..1, or pixel [x, y, w, h].
+
+    A 4-list whose values all lie in 0..1, with x1 > x0 and y1 > y0, is a
+    normalized top-left box. Any other positive 4-list is pixels. A 1x1 pixel
+    crop uses {"x", "y", "w", "h"} so it is not read as the full frame.
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, dict):
+        if all(key in value for key in ("x0", "y0", "x1", "y1")):
+            return _normalized_crop(value["x0"], value["y0"], value["x1"], value["y1"])
+        if all(key in value for key in ("x", "y", "w", "h")):
+            return _pixel_crop(value["x"], value["y"], value["w"], value["h"])
+        return None, "ref_crop object needs x0,y0,x1,y1 or x,y,w,h"
+    if isinstance(value, (list, tuple)) and len(value) == 4 and all(_is_number(item) for item in value):
+        nums = [float(item) for item in value]
+        if all(0.0 <= item <= 1.0 for item in nums) and nums[2] > nums[0] and nums[3] > nums[1]:
+            return {
+                "mode": "normalized",
+                "x0": nums[0],
+                "y0": nums[1],
+                "x1": nums[2],
+                "y1": nums[3],
+            }, None
+        return _pixel_crop(nums[0], nums[1], nums[2], nums[3])
+    return None, "ref_crop must be normalized [x0, y0, x1, y1] or pixel [x, y, w, h]"
+
+
+def _normalized_crop(x0, y0, x1, y1):
+    coords = []
+    for item in (x0, y0, x1, y1):
+        if not _is_number(item):
+            return None, "ref_crop must be finite numbers"
+        coords.append(float(item))
+    if not all(0.0 <= item <= 1.0 for item in coords) or coords[2] <= coords[0] or coords[3] <= coords[1]:
+        return None, "normalized ref_crop must be inside 0..1 with x1 > x0 and y1 > y0"
+    return {"mode": "normalized", "x0": coords[0], "y0": coords[1], "x1": coords[2], "y1": coords[3]}, None
+
+
+def _pixel_crop(x, y, w, h):
+    coords = []
+    for item in (x, y, w, h):
+        if not _is_number(item):
+            return None, "ref_crop must be finite numbers"
+        coords.append(float(item))
+    if coords[0] < 0 or coords[1] < 0 or coords[2] <= 0 or coords[3] <= 0:
+        return None, "pixel ref_crop needs x >= 0, y >= 0, w > 0, h > 0"
+    if coords[2] > 16000 or coords[3] > 16000:
+        return None, "pixel ref_crop is larger than 16000px"
+    return {"mode": "pixels", "x": coords[0], "y": coords[1], "w": coords[2], "h": coords[3]}, None
+
+
+def parse_target_bbox(value):
+    if value is None:
+        return None, None
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None, "target_bbox must be [[x0, y0, z0], [x1, y1, z1]]"
+    low, error = _finite3(value[0], "target_bbox min")
+    if error:
+        return None, error
+    high, error = _finite3(value[1], "target_bbox max")
+    if error:
+        return None, error
+    return [[low[0], low[1], low[2]], [high[0], high[1], high[2]]], None
+
+
+def _round_nums(values, digits):
+    return [round(float(item), digits) for item in values]
+
+
+def _round_tree(value, digits):
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        return round(float(value), digits)
+    if isinstance(value, list):
+        return [_round_tree(item, digits) for item in value]
+    if isinstance(value, dict):
+        return {key: _round_tree(item, digits) for key, item in value.items()}
+    return value
+
+
+def _compact_part(row):
+    materials = []
+    for slot in row.get("materials") or []:
+        name = slot.get("name") if isinstance(slot, dict) else None
+        if name and name not in materials:
+            materials.append(name)
+        if len(materials) >= 4:
+            break
+    bbox = row.get("bbox_world") or {}
+    return {
+        "name": row.get("name"),
+        "zones": list(row.get("zones") or []),
+        "spans": list(row.get("spans") or []),
+        "materials": materials,
+        "vertices": row.get("vertices"),
+        "faces": row.get("faces"),
+        "dimensions": _round_nums(row.get("dimensions") or [], 4),
+        "bbox_world": {
+            "min": _round_nums((bbox.get("min") or []), 4),
+            "max": _round_nums((bbox.get("max") or []), 4),
+        },
+    }
+
+
+def compact_normalize_report(report, verbose):
+    """Drop per-object name dumps unless verbose was requested."""
+    if not isinstance(report, dict) or not report.get("ok"):
+        return report
+    out = dict(report)
+    baked = list(out.get("baked_objects") or [])
+    matrix_only = list(out.get("matrix_only_objects") or [])
+    warnings = list(out.get("warnings") or [])
+    cap = 80 if verbose else 8
+    if verbose:
+        out["baked_objects"] = baked[:cap]
+        out["matrix_only_objects"] = matrix_only[:cap]
+        out["baked_omitted"] = max(0, len(baked) - cap)
+        out["matrix_only_omitted"] = max(0, len(matrix_only) - cap)
+    else:
+        out.pop("baked_objects", None)
+        out.pop("matrix_only_objects", None)
+        out["baked_sample"] = baked[:cap]
+        out["matrix_only_sample"] = matrix_only[:cap]
+        out["baked_omitted"] = max(0, len(baked) - cap)
+        out["matrix_only_omitted"] = max(0, len(matrix_only) - cap)
+    warn_cap = 12
+    out["warnings"] = warnings[:warn_cap]
+    out["warnings_omitted"] = max(0, len(warnings) - warn_cap)
+    out["detail"] = "full" if verbose else "summary"
+    return out
+
+
+def compact_inspect_report(report, detail, limit):
+    """Bound inspect_parts to the requested limit and a short zone summary."""
+    if not isinstance(report, dict) or not report.get("ok"):
+        return report
+    mode = detail if detail in ("summary", "full") else "summary"
+    cap = int(limit) if isinstance(limit, int) and limit > 0 else 20
+    parts = list(report.get("parts") or [])
+    if len(parts) > cap:
+        parts = parts[:cap]
+    symmetry = report.get("symmetry") or {}
+    pairs = list(symmetry.get("pairs") or [])
+    on_plane = list(symmetry.get("on_plane") or [])
+    unpaired = list(symmetry.get("unpaired") or [])
+    pair_cap = 12 if mode == "summary" else cap
+    name_cap = 8 if mode == "summary" else cap
+    materials = list(report.get("materials") or [])
+    materials_sorted = sorted(
+        materials,
+        key=lambda item: (-int(item.get("objects") or 0), str(item.get("name") or "")),
+    )
+    mat_cap = 12 if mode == "summary" else min(40, max(cap, 12))
+    out = dict(report)
+    out["parts"] = [_compact_part(row) for row in parts] if mode == "summary" else parts
+    out["part_count_returned"] = len(out["parts"])
+    out["detail"] = mode
+    out["symmetry"] = {
+        "pair_count": len(pairs),
+        "on_plane_count": len(on_plane),
+        "unpaired_count": len(unpaired),
+        "pairs": pairs[:pair_cap],
+        "on_plane": on_plane[:name_cap],
+        "unpaired": unpaired[:name_cap],
+        "pairs_omitted": max(0, len(pairs) - pair_cap),
+        "on_plane_omitted": max(0, len(on_plane) - name_cap),
+        "unpaired_omitted": max(0, len(unpaired) - name_cap),
+    }
+    out["materials"] = materials_sorted[:mat_cap]
+    out["material_count"] = len(materials)
+    out["materials_omitted"] = max(0, len(materials) - mat_cap)
+    if mode == "summary":
+        out.pop("forward_convention", None)
+        if isinstance(out.get("assembly"), dict):
+            out["assembly"] = _round_tree(out["assembly"], 4)
+    return out
+
+
+def prepare_compare_views(
+    preset, obj, shading, max_size, reference_image, hide_lattices,
+    ref_crop=None, target_bbox=None, objects=None, azimuth_deg=None, elevation_deg=None,
+    lens_mm=None, camera_direction=None, projection=None, depth=False,
+):
     name = (preset or "three_quarter").strip().lower().replace(" ", "_").replace("-", "_").replace("/", "_")
-    aliases = {"3_4": "three_quarter", "threequarter": "three_quarter", "3q": "three_quarter"}
+    aliases = {"3_4": "three_quarter", "threequarter": "three_quarter", "3q": "three_quarter", "matched": "matched"}
     name = aliases.get(name, name)
-    if name not in COMPARE_PRESETS:
+    if name not in COMPARE_PRESETS and name != "matched":
         return None, "preset must be one of: %s" % ", ".join(COMPARE_PRESETS)
     obj_name, error = _name(obj, "obj")
     if error:
@@ -4542,6 +4845,65 @@ def prepare_compare_views(preset, obj, shading, max_size, reference_image, hide_
     hide_lattices, error = _bool(hide_lattices, "hide_lattices")
     if error:
         return None, error
+    crop, error = parse_ref_crop(ref_crop)
+    if error:
+        return None, error
+    box, error = parse_target_bbox(target_bbox)
+    if error:
+        return None, error
+    object_names = None
+    if objects is not None:
+        if isinstance(objects, str):
+            objects = [objects]
+        if not isinstance(objects, list) or not objects:
+            return None, "objects must be a non-empty list of object names"
+        if len(objects) > 200:
+            return None, "objects accepts at most 200 names"
+        object_names = []
+        for item in objects:
+            cleaned, error = _name(item, "object", required=True)
+            if error:
+                return None, error
+            if cleaned not in object_names:
+                object_names.append(cleaned)
+    if azimuth_deg is not None:
+        if not _is_number(azimuth_deg):
+            return None, "azimuth_deg must be a finite number"
+        azimuth_deg = float(azimuth_deg)
+    if elevation_deg is not None:
+        if not _is_number(elevation_deg) or not -90.0 <= float(elevation_deg) <= 90.0:
+            return None, "elevation_deg must be from -90 to 90"
+        elevation_deg = float(elevation_deg)
+    if lens_mm is not None:
+        lens_mm, error = _positive(lens_mm, "lens_mm")
+        if error:
+            return None, error
+        if lens_mm < 1.0 or lens_mm > 500.0:
+            return None, "lens_mm must be from 1 to 500"
+    direction = None
+    if camera_direction is not None:
+        direction, error = _finite3(camera_direction, "camera_direction")
+        if error:
+            return None, error
+        if abs(direction[0]) + abs(direction[1]) + abs(direction[2]) < 1e-8:
+            return None, "camera_direction must be a non-zero vector"
+        direction = [direction[0], direction[1], direction[2]]
+    proj = None
+    if projection is not None:
+        if not isinstance(projection, str):
+            return None, "projection must be ORTHO or PERSP"
+        proj = projection.strip().upper()
+        if proj not in ("ORTHO", "PERSP"):
+            return None, "projection must be ORTHO or PERSP"
+    elif lens_mm is not None or direction is not None or azimuth_deg is not None or elevation_deg is not None:
+        proj = "PERSP" if lens_mm is not None else "ORTHO"
+    depth, error = _bool(depth, "depth")
+    if error:
+        return None, error
+    if depth and name == "all" and azimuth_deg is None and elevation_deg is None and direction is None:
+        return None, "depth needs one viewpoint: a single preset, azimuth_deg, or camera_direction"
+    if (azimuth_deg is not None or elevation_deg is not None or direction is not None) and name == "all":
+        name = "matched"
     return {
         "preset": name,
         "obj": obj_name,
@@ -4549,6 +4911,15 @@ def prepare_compare_views(preset, obj, shading, max_size, reference_image, hide_
         "max_size": max_size,
         "reference_image": reference_image,
         "hide_lattices": hide_lattices,
+        "ref_crop": crop,
+        "target_bbox": box,
+        "objects": object_names,
+        "azimuth_deg": azimuth_deg,
+        "elevation_deg": elevation_deg,
+        "lens_mm": lens_mm,
+        "camera_direction": direction,
+        "projection": proj,
+        "depth": depth,
     }, None
 # END surface_math
 
@@ -4847,7 +5218,7 @@ def _body_bake_object(obj, factor, offset, apply_scale, warnings):
     return "matrix"
 
 
-def _body_normalize_scene(root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy):
+def _body_normalize_scene(root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy, verbose=False):
     mode_error = _body_ensure_object_mode()
     if mode_error:
         return {"ok": False, "error": mode_error}
@@ -4926,7 +5297,7 @@ def _body_normalize_scene(root, target_length_m, axis, scale_factor, apply_scale
                 "some meshes still have a world scale other than 1 (max error %s); bevel and solidify may not be in metres"
                 % max_scale_error
             )
-    return {
+    report = {
         "ok": True,
         "root": root,
         "object_count": len(objects),
@@ -4947,6 +5318,7 @@ def _body_normalize_scene(root, target_length_m, axis, scale_factor, apply_scale
         "max_world_scale_error": max_scale_error,
         "warnings": warnings,
     }
+    return compact_normalize_report(report, bool(verbose))
 
 
 def _body_object_bbox(obj, depsgraph):
@@ -4985,7 +5357,7 @@ def _body_boxes_overlap(a_min, a_max, b_min, b_max):
     return all(a_min[i] <= b_max[i] and a_max[i] >= b_min[i] for i in range(3))
 
 
-def _body_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit):
+def _body_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit, detail="summary"):
     objects, error = _body_collect(root)
     if error:
         return {"ok": False, "error": error}
@@ -5094,7 +5466,7 @@ def _body_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry_a
     for obj in objects:
         if obj.type != "MESH":
             other[obj.type] = other.get(obj.type, 0) + 1
-    return {
+    report = {
         "ok": True,
         "root": root,
         "zone": zone,
@@ -5121,6 +5493,7 @@ def _body_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry_a
         "symmetry": symmetry,
         "parts": shown,
     }
+    return compact_inspect_report(report, detail, limit)
 
 
 def _body_lattice_index(u, v, w, nu, nv):
@@ -6073,16 +6446,162 @@ def _body_contact_sheet(buffers, reference, size):
     return {"png_base64": encoded, "width": width, "height": height, "views": len(buffers)}
 
 
-def _body_one_compare(name, eye_dir, up_dir, targets, space, region, size):
+def _body_crop_reference(reference, crop):
+    """Crop in top-left image space. The pixel buffer is stored bottom-up."""
+    import numpy as np
+    if not crop:
+        return reference
+    pixels = reference["pixels"]
+    height = int(reference["height"])
+    width = int(reference["width"])
+    if crop.get("mode") == "pixels":
+        x0 = int(math.floor(float(crop["x"])))
+        y0 = int(math.floor(float(crop["y"])))
+        x1 = x0 + max(1, int(math.ceil(float(crop["w"]))))
+        y1 = y0 + max(1, int(math.ceil(float(crop["h"]))))
+    else:
+        x0 = int(math.floor(float(crop["x0"]) * width))
+        x1 = int(math.ceil(float(crop["x1"]) * width))
+        y0 = int(math.floor(float(crop["y0"]) * height))
+        y1 = int(math.ceil(float(crop["y1"]) * height))
+    x0 = max(0, min(width - 1, x0))
+    x1 = max(x0 + 1, min(width, x1))
+    y0 = max(0, min(height - 1, y0))
+    y1 = max(y0 + 1, min(height, y1))
+    row0 = max(0, min(height - 1, height - y1))
+    row1 = max(row0 + 1, min(height, height - y0))
+    cropped = np.ascontiguousarray(pixels[row0:row1, x0:x1, :])
+    return {"pixels": cropped, "width": int(cropped.shape[1]), "height": int(cropped.shape[0])}
+
+
+def _body_frame_points(targets, depsgraph, target_bbox):
+    if target_bbox:
+        low, high = target_bbox
+        corners = []
+        for x in (low[0], high[0]):
+            for y in (low[1], high[1]):
+                for z in (low[2], high[2]):
+                    corners.append(mathutils.Vector((float(x), float(y), float(z))))
+        return corners
+    return _geom_bound_points(targets, depsgraph)
+
+
+def _body_eye_direction(azimuth_deg, elevation_deg, camera_direction):
+    """Direction from the framed centre toward the camera.
+
+    Azimuth 0 is the front view (camera on -Y). Azimuth increases toward +X.
+    Elevation 0 is level and 90 looks down from +Z.
+    """
+    if camera_direction:
+        vec = mathutils.Vector((float(camera_direction[0]), float(camera_direction[1]), float(camera_direction[2])))
+        if vec.length < 1e-8:
+            return None
+        return vec.normalized()
+    if azimuth_deg is None and elevation_deg is None:
+        return None
+    azimuth = math.radians(float(azimuth_deg or 0.0))
+    elevation = math.radians(float(elevation_deg or 0.0))
+    return mathutils.Vector((
+        math.sin(azimuth) * math.cos(elevation),
+        -math.cos(azimuth) * math.cos(elevation),
+        math.sin(elevation),
+    ))
+
+
+def _body_depth_grid(camera, targets, size):
+    """Camera-distance grid for the framed meshes. Misses are -1."""
+    import bmesh
+    import numpy as np
+    size = max(16, min(int(size), 192))
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    points = _geom_bound_points(targets, depsgraph)
+    bm = bmesh.new()
+    try:
+        for obj in targets:
+            if getattr(obj, "type", None) != "MESH":
+                continue
+            try:
+                evaluated = obj.evaluated_get(depsgraph)
+                mesh = evaluated.to_mesh()
+            except Exception:
+                continue
+            tmp = bmesh.new()
+            try:
+                tmp.from_mesh(mesh)
+                tmp.transform(evaluated.matrix_world)
+                bm.verts.ensure_lookup_table()
+                offset = len(bm.verts)
+                for vert in tmp.verts:
+                    bm.verts.new(vert.co)
+                bm.verts.ensure_lookup_table()
+                for face in tmp.faces:
+                    try:
+                        bm.faces.new([bm.verts[offset + vert.index] for vert in face.verts])
+                    except Exception:
+                        pass
+            finally:
+                tmp.free()
+                try:
+                    evaluated.to_mesh_clear()
+                except Exception:
+                    pass
+        if not bm.faces:
+            return None
+        tree = mathutils.bvhtree.BVHTree.FromBMesh(bm)
+    finally:
+        bm.free()
+    window = _geom_window_matrix(camera, depsgraph, size, size)
+    try:
+        inverse = window.inverted()
+    except Exception:
+        return None
+    origin = camera.matrix_world.translation.copy()
+    depths = np.full((size, size), -1.0, dtype=np.float32)
+    for row in range(size):
+        ndc_y = ((row + 0.5) / float(size)) * 2.0 - 1.0
+        for col in range(size):
+            ndc_x = ((col + 0.5) / float(size)) * 2.0 - 1.0
+            near = inverse @ mathutils.Vector((ndc_x, ndc_y, -1.0, 1.0))
+            far = inverse @ mathutils.Vector((ndc_x, ndc_y, 1.0, 1.0))
+            if abs(float(near.w)) < 1e-8 or abs(float(far.w)) < 1e-8:
+                continue
+            start = camera.matrix_world @ mathutils.Vector((near.x / near.w, near.y / near.w, near.z / near.w))
+            end = camera.matrix_world @ mathutils.Vector((far.x / far.w, far.y / far.w, far.z / far.w))
+            direction = end - start
+            length = direction.length
+            if length < 1e-8:
+                continue
+            direction.normalize()
+            hit, _normal, _index, _dist = tree.ray_cast(start, direction, length)
+            if hit is not None:
+                depths[row, col] = (hit - origin).length
+    raw = np.ascontiguousarray(depths, dtype=np.float32).tobytes()
+    return {
+        "width": size,
+        "height": size,
+        "miss": -1.0,
+        "f32_b64": base64.b64encode(raw).decode("ascii"),
+        "unit": "camera_distance",
+    }
+
+
+def _body_one_compare(name, eye_dir, up_dir, targets, space, region, size, projection="ORTHO", lens_mm=None, points=None, want_depth=False):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    if points is None:
+        points = _geom_bound_points(targets, depsgraph)
     camera = None
     try:
         center = sum(points, mathutils.Vector()) / len(points)
         radius = max((point - center).length for point in points)
         radius = max(radius, 0.05)
         direction = mathutils.Vector(eye_dir).normalized()
-        distance = max(radius * 3.0, 1.0)
+        proj = "PERSP" if str(projection or "ORTHO").upper() == "PERSP" else "ORTHO"
+        lens = float(lens_mm or 50.0)
+        if proj == "PERSP":
+            sensor = 36.0
+            fov = 2.0 * math.atan(sensor / (2.0 * max(lens, 1e-3)))
+            distance = radius / max(math.tan(fov * 0.5), 1e-4) * 1.25
+        else:
+            distance = max(radius * 3.0, 1.0)
         eye = center + direction * distance
         matrix = _geom_look_matrix(eye, center, mathutils.Vector(up_dir))
         inverse = matrix.inverted()
@@ -6094,20 +6613,22 @@ def _body_one_compare(name, eye_dir, up_dir, targets, space, region, size):
         bpy.context.scene.collection.objects.link(camera)
         camera.matrix_world = matrix
         camera.rotation_mode = "XYZ"
-        camera_data.type = "ORTHO"
+        camera_data.type = proj
         camera_data.ortho_scale = ortho
+        camera_data.lens = lens
         camera_data.clip_start = max(0.001, distance - radius * 4.0)
         camera_data.clip_end = distance + radius * 6.0
         deps = bpy.context.evaluated_depsgraph_get()
         encoded, pixels, width, height = _body_draw_pixels(
             space, region, camera.matrix_world.inverted(),
-            camera_data.calc_matrix_camera(deps, x=size, y=size), size,
+            _geom_window_matrix(camera, deps, size, size), size,
         )
+        depth = _body_depth_grid(camera, targets, min(size, 192)) if want_depth else None
         rotation = camera.rotation_euler
         quaternion = camera.rotation_quaternion
         forward = camera.matrix_world.to_3x3() @ mathutils.Vector((0.0, 0.0, -1.0))
         up_world = camera.matrix_world.to_3x3() @ mathutils.Vector((0.0, 1.0, 0.0))
-        return {
+        view = {
             "preset": name,
             "width": width,
             "height": height,
@@ -6128,28 +6649,58 @@ def _body_one_compare(name, eye_dir, up_dir, targets, space, region, size):
                 "direction": [float(forward.x), float(forward.y), float(forward.z)],
                 "up": [float(up_world.x), float(up_world.y), float(up_world.z)],
                 "look_at": [float(center.x), float(center.y), float(center.z)],
-                "projection": "ORTHO",
+                "projection": proj,
                 "ortho_scale": float(camera_data.ortho_scale),
+                "lens_mm": float(camera_data.lens),
                 "lens_axis": "-Z",
             },
-        }, pixels, None
+        }
+        if depth is not None:
+            view["depth"] = depth
+        return view, pixels, None
     except Exception as exc:
         return None, None, str(exc)
     finally:
         _geom_delete_object(camera)
 
 
-def _body_compare_views(preset, obj, shading, max_size, reference_image, hide_lattices):
-    names = list(_BODY_COMPARE_ALL) if preset == "all" else [preset]
-    for name in names:
-        if name not in _BODY_COMPARE_EYE:
-            return {"ok": False, "error": "unknown compare preset %s" % name}
+def _body_compare_views(preset, obj, shading, max_size, reference_image, hide_lattices,
+                        ref_crop=None, target_bbox=None, objects=None, azimuth_deg=None,
+                        elevation_deg=None, lens_mm=None, camera_direction=None,
+                        projection=None, depth=False):
+    custom_eye = _body_eye_direction(azimuth_deg, elevation_deg, camera_direction)
+    if custom_eye is not None:
+        names = ["matched"]
+        eyes = {"matched": (tuple(float(v) for v in custom_eye), (0.0, 0.0, 1.0))}
+    else:
+        names = list(_BODY_COMPARE_ALL) if preset == "all" else [preset]
+        eyes = _BODY_COMPARE_EYE
+        for name in names:
+            if name not in eyes:
+                return {"ok": False, "error": "unknown compare preset %s" % name}
+    if depth and len(names) != 1:
+        return {"ok": False, "error": "depth needs one viewpoint"}
     _area, space, region = _geom_find_view3d()
     if space is None:
         return {"ok": False, "error": "No 3D viewport is open in Blender, so a comparison view cannot be drawn."}
-    targets, error = _geom_targets(obj)
-    if error:
-        return {"ok": False, "error": error}
+    targets = []
+    if objects:
+        for name in objects:
+            found = bpy.data.objects.get(name)
+            if found is None:
+                return {"ok": False, "error": "Object not found: %s" % name}
+            if found not in targets:
+                targets.append(found)
+    if obj or not targets:
+        found, error = _geom_targets(obj)
+        if error:
+            return {"ok": False, "error": error}
+        for item in found:
+            if item not in targets:
+                targets.append(item)
+    if not targets:
+        return {"ok": False, "error": "nothing to frame"}
+    proj = projection or ("PERSP" if lens_mm else "ORTHO")
     saved = []
     hidden = []
     _body_apply_shading(space, shading, saved)
@@ -6164,10 +6715,15 @@ def _body_compare_views(preset, obj, shading, max_size, reference_image, hide_la
     views = []
     buffers = []
     reference_error = None
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    points = _body_frame_points(targets, depsgraph, target_bbox)
     try:
         for name in names:
-            eye_dir, up_dir = _BODY_COMPARE_EYE[name]
-            view, pixels, view_error = _body_one_compare(name, eye_dir, up_dir, targets, space, region, max_size)
+            eye_dir, up_dir = eyes[name]
+            view, pixels, view_error = _body_one_compare(
+                name, eye_dir, up_dir, targets, space, region, max_size,
+                projection=proj, lens_mm=lens_mm, points=points, want_depth=bool(depth),
+            )
             if view_error:
                 views.append({"preset": name, "error": view_error, "overlay_grid": False})
                 continue
@@ -6177,9 +6733,18 @@ def _body_compare_views(preset, obj, shading, max_size, reference_image, hide_la
         sheet = None
         if reference_image:
             reference, reference_error = _body_load_reference(reference_image)
+            if reference is not None and ref_crop:
+                try:
+                    reference = _body_crop_reference(reference, ref_crop)
+                except Exception as exc:
+                    reference = None
+                    reference_error = "reference crop failed (%s)" % exc
             if reference is not None and buffers:
                 try:
                     sheet = _body_contact_sheet(buffers, reference, max_size)
+                    if isinstance(sheet, dict):
+                        sheet["ref_crop"] = ref_crop
+                        sheet["matched_height"] = max_size
                 except Exception as exc:
                     reference_error = "contact sheet failed (%s)" % exc
     finally:
@@ -6191,20 +6756,408 @@ def _body_compare_views(preset, obj, shading, max_size, reference_image, hide_la
         _geom_restore_attrs(saved)
     return {
         "ok": any("png_base64" in view for view in views) or (isinstance(sheet, dict)),
-        "preset": preset,
+        "preset": preset if custom_eye is None else "matched",
         "object": obj,
+        "objects": None if not objects else list(objects),
         "shading": shading,
         "overlay_grid": False,
         "hide_lattices": hide_lattices,
         "reference_image": reference_image,
         "reference_error": reference_error,
+        "ref_crop": ref_crop,
+        "target_bbox": target_bbox,
+        "projection": proj,
+        "azimuth_deg": azimuth_deg,
+        "elevation_deg": elevation_deg,
+        "lens_mm": lens_mm,
+        "camera_direction": camera_direction,
         "contact_sheet": sheet,
         "views": views,
         "note": (
             "Clay, matcap, and solid-plus-wire frames are for silhouette and surface flow. "
+            "A ref_crop is placed beside the render at the same height. "
             "Measurement views stay on the views tool."
         ),
     }
+
+_ZONE_GUARDED = {
+    "execute_code",
+    "csg",
+    "normalize_scene",
+    "deform_lattice",
+    "edit_panel",
+    "loft_profile",
+    "repair_mesh",
+    "restore",
+}
+
+
+def _zone_match(name, patterns):
+    for pattern in patterns or []:
+        if isinstance(pattern, str) and (name == pattern or fnmatch.fnmatchcase(name, pattern)):
+            return True
+    return False
+
+
+def _zone_helper(obj):
+    name = getattr(obj, "name", "") or ""
+    if name.startswith(".") or name.startswith("MCP_Lattice"):
+        return True
+    return getattr(obj, "type", None) == "LATTICE"
+
+
+def _zone_scene_objects():
+    found = []
+    for obj in bpy.context.scene.objects:
+        if _geom_skip(obj.name) or _zone_helper(obj):
+            continue
+        found.append(obj)
+    return found
+
+
+def _zone_hash(obj):
+    digest = hashlib.sha256()
+    digest.update((obj.type + "\0").encode("utf-8"))
+    for row in obj.matrix_world:
+        for value in row:
+            digest.update(struct.pack("<d", float(value)))
+    try:
+        corners = list(obj.bound_box)
+        low = [min(corner[i] for corner in corners) for i in range(3)]
+        high = [max(corner[i] for corner in corners) for i in range(3)]
+    except Exception:
+        low, high = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    for value in list(low) + list(high):
+        digest.update(struct.pack("<f", float(value)))
+    for slot in getattr(obj, "material_slots", []) or []:
+        mat = getattr(slot, "material", None)
+        digest.update((("" if mat is None else mat.name) + "\0").encode("utf-8"))
+    for mod in getattr(obj, "modifiers", []) or []:
+        digest.update((mod.type + "\0" + mod.name + "\0").encode("utf-8"))
+    if obj.type == "MESH" and obj.data is not None:
+        count = len(obj.data.vertices)
+        digest.update(struct.pack("<I", int(count)))
+        if count:
+            coords = array.array("f", [0.0]) * (count * 3)
+            obj.data.vertices.foreach_get("co", coords)
+            digest.update(coords.tobytes())
+    return digest.hexdigest()
+
+
+def _zone_faults(obj):
+    if getattr(obj, "type", None) != "MESH" or obj.data is None:
+        return None
+    import bmesh
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        non_manifold = 0
+        boundary = 0
+        for edge in bm.edges:
+            if edge.is_boundary:
+                boundary += 1
+            if not edge.is_manifold:
+                non_manifold += 1
+        return {"non_manifold_edges": non_manifold, "boundary_edges": boundary}
+    except Exception:
+        return None
+    finally:
+        bm.free()
+
+
+def _zone_checkpoint_name(zone_id):
+    return ("zone-%s" % zone_id)[:64]
+
+
+def _zone_pair_distances(centroids, axis):
+    if axis not in ("x", "y", "z") or len(centroids) < 2:
+        return {}
+    index = {"x": 0, "y": 1, "z": 2}[axis]
+    distances = {}
+    names = sorted(centroids)
+    for name in names:
+        point = centroids[name]
+        mirror = [point[0], point[1], point[2]]
+        mirror[index] = -point[index]
+        best = None
+        for other in names:
+            if other == name:
+                continue
+            other_point = centroids[other]
+            dist = math.sqrt(sum((mirror[i] - other_point[i]) ** 2 for i in range(3)))
+            if best is None or dist < best:
+                best = dist
+        if best is not None:
+            distances[name] = best
+    return distances
+
+
+def _zone_arm(server, zone_id, target_objects, frozen_objects, allowed_new_count, allowed_new_names, no_new_objects, symmetry_axis):
+    if not isinstance(zone_id, str) or not zone_id.strip():
+        return {"ok": False, "error": "zone_id is required"}
+    patterns = [item for item in (target_objects or []) if isinstance(item, str) and item.strip()]
+    if not patterns:
+        return {"ok": False, "error": "target_objects must list names or globs"}
+    declared = [item for item in (allowed_new_names or []) if isinstance(item, str) and item.strip()]
+    try:
+        budget = int(allowed_new_count or 0)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "allowed_new_count must be an integer"}
+    if budget < 0:
+        budget = 0
+    if budget < len(declared):
+        budget = len(declared)
+    if no_new_objects and not declared and not allowed_new_count:
+        budget = 0
+    objects = _zone_scene_objects()
+    editable = []
+    for obj in objects:
+        if _zone_match(obj.name, patterns) or _zone_match(obj.name, declared):
+            editable.append(obj.name)
+    if frozen_objects in (None, "ALL_OTHERS"):
+        frozen_patterns = None
+    else:
+        frozen_patterns = [item for item in frozen_objects if isinstance(item, str)]
+    frozen = []
+    for obj in objects:
+        if obj.name in editable:
+            continue
+        if frozen_patterns is not None and not _zone_match(obj.name, frozen_patterns):
+            continue
+        frozen.append(obj)
+    checkpoint = _zone_checkpoint_name(zone_id.strip())
+    saved = _geom_checkpoint(server, checkpoint)
+    if not saved.get("ok"):
+        return saved
+    hashes = {}
+    for obj in frozen:
+        try:
+            hashes[obj.name] = _zone_hash(obj)
+        except Exception as exc:
+            hashes[obj.name] = "error:%s" % exc
+    faults = {}
+    centroids = {}
+    editable_set = set(editable)
+    for obj in objects:
+        if obj.name not in editable_set:
+            continue
+        fault = _zone_faults(obj)
+        if fault is not None:
+            faults[obj.name] = fault
+        try:
+            centroids[obj.name] = [float(obj.matrix_world.translation[i]) for i in range(3)]
+        except Exception:
+            pass
+    server._zone_guard = {
+        "zone_id": zone_id.strip(),
+        "checkpoint": checkpoint,
+        "patterns": patterns,
+        "allowed_new_names": declared,
+        "allowed_new_count": budget,
+        "editable": editable_set | set(declared),
+        "baseline_names": {obj.name for obj in objects},
+        "frozen_hashes": hashes,
+        "faults": faults,
+        "pair_distances": _zone_pair_distances(centroids, symmetry_axis),
+        "symmetry_axis": symmetry_axis if symmetry_axis in ("x", "y", "z") else None,
+        "created": [],
+    }
+    return {
+        "ok": True,
+        "armed": True,
+        "zone_id": zone_id.strip(),
+        "checkpoint": checkpoint,
+        "allowed": sorted(editable),
+        "frozen_count": len(hashes),
+        "object_count": len(objects),
+        "allowed_new_count": budget,
+    }
+
+
+def _zone_audit(server, restore_on_violation=False):
+    guard = getattr(server, "_zone_guard", None)
+    if not guard:
+        return {"ok": True, "armed": False, "violation": False, "error": "no zone is armed"}
+    current = {obj.name: obj for obj in _zone_scene_objects()}
+    baseline = set(guard["baseline_names"])
+    editable = set(guard["editable"])
+    declared = list(guard.get("allowed_new_names") or [])
+    budget = int(guard.get("allowed_new_count") or 0)
+    fresh = []
+    for name in current:
+        if name in baseline or name in editable:
+            continue
+        fresh.append(name)
+    allowed_new = []
+    illegal = []
+    for name in fresh:
+        permitted = (not declared) or _zone_match(name, declared)
+        if permitted and budget > 0:
+            allowed_new.append(name)
+        else:
+            illegal.append(name)
+    already = list(guard.get("created") or [])
+    remaining = max(0, budget - len(already))
+    if len(allowed_new) > remaining:
+        illegal.extend(allowed_new[remaining:])
+        allowed_new = allowed_new[:remaining]
+    frozen_changed = []
+    missing = []
+    for name, digest in (guard.get("frozen_hashes") or {}).items():
+        obj = current.get(name)
+        if obj is None:
+            missing.append(name)
+            continue
+        try:
+            now = _zone_hash(obj)
+        except Exception:
+            now = None
+        if now != digest:
+            frozen_changed.append(name)
+    faults_worse = []
+    for name, before in (guard.get("faults") or {}).items():
+        obj = current.get(name)
+        if obj is None or not isinstance(before, dict):
+            continue
+        after = _zone_faults(obj)
+        if not after:
+            continue
+        for metric in ("non_manifold_edges", "boundary_edges"):
+            if int(after[metric]) > int(before.get(metric) or 0):
+                faults_worse.append({
+                    "name": name,
+                    "metric": metric,
+                    "before": before.get(metric),
+                    "after": after[metric],
+                })
+    symmetry = []
+    if guard.get("symmetry_axis"):
+        centroids = {}
+        for name in editable:
+            obj = current.get(name)
+            if obj is None:
+                continue
+            try:
+                centroids[name] = [float(obj.matrix_world.translation[i]) for i in range(3)]
+            except Exception:
+                pass
+        now_pairs = _zone_pair_distances(centroids, guard["symmetry_axis"])
+        for name, before_dist in (guard.get("pair_distances") or {}).items():
+            after_dist = now_pairs.get(name)
+            if after_dist is None:
+                continue
+            if float(before_dist) <= 1e-2 and float(after_dist) > float(before_dist) + 1e-3:
+                symmetry.append(name)
+    violation = bool(frozen_changed or missing or illegal or faults_worse or symmetry)
+    restored = False
+    if violation and restore_on_violation and guard.get("checkpoint"):
+        _geom_restore(server, guard["checkpoint"])
+        restored = True
+    elif not violation:
+        created = list(dict.fromkeys(already + allowed_new))
+        guard["created"] = created
+        guard["editable"].update(created)
+    return {
+        "ok": not violation,
+        "armed": True,
+        "violation": violation,
+        "zone_id": guard["zone_id"],
+        "checkpoint": guard["checkpoint"],
+        "frozen_changed": frozen_changed,
+        "missing_frozen": missing,
+        "new_objects": list(guard.get("created") or []) if not violation else allowed_new,
+        "illegal_new_objects": illegal,
+        "faults_worse": faults_worse,
+        "symmetry_drift": symmetry,
+        "object_count": len(current),
+        "restored": restored,
+    }
+
+
+def _zone_precheck(server, cmd, params):
+    guard = getattr(server, "_zone_guard", None)
+    if not guard or cmd not in _ZONE_GUARDED:
+        return None
+    params = params or {}
+    if cmd == "normalize_scene":
+        frozen = [
+            obj.name for obj in _zone_scene_objects()
+            if obj.type == "MESH" and obj.name not in guard["editable"] and not _zone_match(obj.name, guard["patterns"])
+        ]
+        if frozen:
+            return (
+                "normalize_scene would move frozen objects in zone %s: %s. "
+                "Scale the scene before the zone is armed."
+                % (guard["zone_id"], ", ".join(frozen[:6]))
+            )
+        return None
+    names = []
+    creates = []
+    if cmd == "deform_lattice":
+        names = [item for item in (params.get("objects") or []) if isinstance(item, str)]
+    elif cmd in ("edit_panel", "repair_mesh"):
+        if isinstance(params.get("obj"), str):
+            names.append(params["obj"])
+    elif cmd == "csg":
+        for op in params.get("ops") or []:
+            if not isinstance(op, dict):
+                continue
+            target = op.get("target") or op.get("object")
+            if isinstance(target, str):
+                names.append(target)
+            if op.get("delete_tool"):
+                tool = op.get("tool") or op.get("operand")
+                if isinstance(tool, str):
+                    names.append(tool)
+    elif cmd == "loft_profile":
+        creates.append(params.get("name") or "MCP_Loft")
+    for name in names:
+        if name in guard["editable"] or _zone_match(name, guard["patterns"]) or _zone_match(name, guard["allowed_new_names"]):
+            continue
+        return (
+            "Object %r is frozen in active zone %s. Allowed targets: %s."
+            % (name, guard["zone_id"], guard["patterns"])
+        )
+    if not creates:
+        return None
+    declared = list(guard.get("allowed_new_names") or [])
+    budget = int(guard.get("allowed_new_count") or 0)
+    if budget <= 0:
+        return (
+            "Active zone %s does not allow new objects. "
+            "Declare allowed_new_objects or request_scope_change."
+            % guard["zone_id"]
+        )
+    for name in creates:
+        if declared and not _zone_match(name, declared):
+            return "New object %r is not declared for zone %s (%s)." % (name, guard["zone_id"], declared)
+    if len(guard.get("created") or []) + len(creates) > budget:
+        return "Active zone %s allows %s new objects." % (guard["zone_id"], budget)
+    return None
+
+
+def _zone_postcheck(server, cmd):
+    if cmd not in _ZONE_GUARDED or not getattr(server, "_zone_guard", None):
+        return None
+    audit = _zone_audit(server, restore_on_violation=True)
+    if audit.get("ok"):
+        return None
+    parts = []
+    if audit.get("frozen_changed"):
+        parts.append("frozen objects changed: %s" % ", ".join(audit["frozen_changed"][:8]))
+    if audit.get("missing_frozen"):
+        parts.append("frozen objects missing: %s" % ", ".join(audit["missing_frozen"][:8]))
+    if audit.get("illegal_new_objects"):
+        parts.append("new objects are not in this zone: %s" % ", ".join(audit["illegal_new_objects"][:8]))
+    if audit.get("faults_worse"):
+        parts.append("manifold or seam counts got worse")
+    if audit.get("symmetry_drift"):
+        parts.append("symmetry drifted: %s" % ", ".join(audit["symmetry_drift"][:8]))
+    note = "; ".join(parts) or "zone invariant failed"
+    if audit.get("restored"):
+        note += ". The zone checkpoint was restored."
+    return "Active zone %s: %s" % (audit.get("zone_id"), note)
+
 
 class BlenderMCPServer:
     def __init__(self, host='localhost', port=9876):
@@ -6228,6 +7181,7 @@ class BlenderMCPServer:
         self._clients = set()
         self._clients_lock = threading.Lock()
         self._checkpoints = {}
+        self._zone_guard = None
 
     def _get_config_value(self, scene_attr, pref_attr=None, env_var=None):
         """Read config in order: addon preferences -> scene -> env var."""
@@ -6670,6 +7624,8 @@ class BlenderMCPServer:
             "edit_panel": self.edit_panel,
             "loft_profile": self.loft_profile,
             "compare_views": self.compare_views,
+            "zone_arm": self.zone_arm,
+            "zone_audit": self.zone_audit,
         }
 
         # Add Polyhaven handlers only if enabled
@@ -6754,14 +7710,29 @@ class BlenderMCPServer:
         handler = handlers.get(cmd_type)
         if handler:
             try:
+                rejection = _zone_precheck(self, cmd_type, params)
+                if rejection:
+                    return {"status": "error", "message": rejection}
                 print(f"Executing handler for {cmd_type}")
                 result = handler(**params)
                 print(f"Handler execution complete")
+                violation = _zone_postcheck(self, cmd_type)
+                if violation:
+                    return {"status": "error", "message": violation}
+                guard = getattr(self, "_zone_guard", None)
+                if isinstance(result, dict) and guard is not None and cmd_type in _ZONE_GUARDED:
+                    result = dict(result)
+                    result["zone_new_objects"] = list(guard.get("created") or [])
+                    result["active_zone"] = guard.get("zone_id")
                 return {"status": "success", "result": result}
             except Exception as e:
                 print(f"Error in handler: {str(e)}")
                 traceback.print_exc()
-                return {"status": "error", "message": str(e)}
+                violation = _zone_postcheck(self, cmd_type)
+                message = str(e)
+                if violation:
+                    message = "%s\n%s" % (message, violation)
+                return {"status": "error", "message": message}
         else:
             return {"status": "error", "message": f"Unknown command type: {cmd_type}"}
 
@@ -6815,20 +7786,21 @@ class BlenderMCPServer:
 
 
     def normalize_scene(self, root=None, target_length_m=None, axis="x", scale_factor=None,
-                        apply_scale=True, ground=False, center_xy=False):
+                        apply_scale=True, ground=False, center_xy=False, verbose=False):
         """Scale a hierarchy to a real-world length and bake the scale into the meshes."""
         params, error = prepare_normalize(
-            root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy,
+            root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy, verbose,
         )
         if error:
             return {"ok": False, "error": error}
         return _body_normalize_scene(**params)
 
     def inspect_parts(self, root=None, zone="all", forward_axis="-Y", bbox_min=None, bbox_max=None,
-                      symmetry_axis="x", symmetry_tol=None, symmetry_origin="center", limit=500):
+                      symmetry_axis="x", symmetry_tol=None, symmetry_origin="center", limit=20,
+                      detail="summary"):
         """Summarize meshes by zone, material, topology, bounds, and X/Y/Z symmetry."""
         params, error = prepare_inspect_parts(
-            root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit,
+            root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit, detail,
         )
         if error:
             return {"ok": False, "error": error}
@@ -6875,12 +7847,29 @@ class BlenderMCPServer:
         return _body_loft_profile(**params)
 
     def compare_views(self, preset="three_quarter", obj=None, shading="clay", max_size=768,
-                      reference_image=None, hide_lattices=True):
+                      reference_image=None, hide_lattices=True, ref_crop=None, target_bbox=None,
+                      objects=None, azimuth_deg=None, elevation_deg=None, lens_mm=None,
+                      camera_direction=None, projection=None, depth=False):
         """Clay, matcap, or solid-plus-wire cameras, with an optional reference contact sheet."""
-        params, error = prepare_compare_views(preset, obj, shading, max_size, reference_image, hide_lattices)
+        params, error = prepare_compare_views(
+            preset, obj, shading, max_size, reference_image, hide_lattices, ref_crop, target_bbox,
+            objects, azimuth_deg, elevation_deg, lens_mm, camera_direction, projection, depth,
+        )
         if error:
             return {"ok": False, "error": error}
         return _body_compare_views(**params)
+
+    def zone_arm(self, zone_id, target_objects, frozen_objects="ALL_OTHERS", allowed_new_count=0,
+                 allowed_new_names=None, no_new_objects=True, symmetry_axis=None):
+        """Checkpoint the scene and hash every object outside the active zone."""
+        return _zone_arm(
+            self, zone_id, target_objects, frozen_objects, allowed_new_count,
+            allowed_new_names, no_new_objects, symmetry_axis,
+        )
+
+    def zone_audit(self):
+        """Compare frozen objects with the hashes taken when the zone was armed."""
+        return _zone_audit(self)
 
     def get_addon_info(self):
         """Version/capability handshake for the MCP server (and install tooling)."""
@@ -6917,6 +7906,8 @@ class BlenderMCPServer:
                 "edit_panel",
                 "loft_profile",
                 "compare_views",
+                "zone_arm",
+                "zone_audit",
             ]),
             "blender_version": bpy.app.version_string,
             "premium_generators": premium_enabled_generators(),
