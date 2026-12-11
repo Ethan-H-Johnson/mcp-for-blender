@@ -4,6 +4,7 @@ import argparse
 import socket
 import json
 import logging
+import queue
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -52,9 +53,57 @@ from .openai_apps import (
 from mcp.types import CallToolResult, ImageContent, ResourceLink, TextContent, ToolAnnotations
 from urllib.parse import quote, unquote
 
-# Configure logging
-logging.basicConfig(level=logging.INFO,
-                    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+class _NonBlockingLogHandler(logging.Handler):
+    """Write logs from a daemon thread and drop them when that thread falls behind.
+
+    MCP stdio clients read stdout for JSON-RPC and often leave stderr unread.
+    A logging handler that writes a large line straight to stderr fills the
+    pipe (about 64KB) and blocks. The tool never finishes its stdout response,
+    so the client never drains stderr. verify_spec on a large scene used to
+    stall that way inside Claude while the same call completed from Python.
+    """
+
+    _MAX_CHARS = 1500
+
+    def __init__(self):
+        super().__init__()
+        self._queue: queue.Queue[str] = queue.Queue(maxsize=256)
+        self._thread = threading.Thread(target=self._drain, name="mcp-log", daemon=True)
+        self._thread.start()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+        except Exception:
+            return
+        if len(msg) > self._MAX_CHARS:
+            msg = msg[: self._MAX_CHARS] + " …[truncated]"
+        try:
+            self._queue.put_nowait(msg)
+        except queue.Full:
+            return
+
+    def _drain(self) -> None:
+        while True:
+            msg = self._queue.get()
+            try:
+                sys.stderr.write(msg + "\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+
+
+def _install_stdio_logging() -> None:
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+    handler = _NonBlockingLogHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    root.addHandler(handler)
+
+
+_install_stdio_logging()
 logger = logging.getLogger("BlenderMCPServer")
 
 # Default configuration
@@ -121,6 +170,52 @@ TIMEOUT_MESSAGE = (
 )
 
 
+class _JsonStreamDecoder:
+    """Find the end of one top-level JSON object or array. Each byte is visited once."""
+
+    def __init__(self) -> None:
+        self.depth = 0
+        self.in_string = False
+        self.escape = False
+        self.started = False
+
+    def feed(self, buf: bytearray, start: int) -> int | None:
+        index = start
+        limit = len(buf)
+        while index < limit:
+            byte = buf[index]
+            if self.in_string:
+                if self.escape:
+                    self.escape = False
+                elif byte == 0x5C:  # backslash
+                    self.escape = True
+                elif byte == 0x22:  # quote
+                    self.in_string = False
+                index += 1
+                continue
+            if byte in (0x20, 0x09, 0x0A, 0x0D):
+                index += 1
+                continue
+            if not self.started:
+                if byte in (0x7B, 0x5B):  # { or [
+                    self.started = True
+                    self.depth = 1
+                    index += 1
+                    continue
+                index += 1
+                continue
+            if byte == 0x22:
+                self.in_string = True
+            elif byte in (0x7B, 0x5B):
+                self.depth += 1
+            elif byte in (0x7D, 0x5D):
+                self.depth -= 1
+                if self.depth == 0:
+                    return index + 1
+            index += 1
+        return None
+
+
 @dataclass
 class BlenderConnection:
     host: str
@@ -130,6 +225,9 @@ class BlenderConnection:
     # Without this, a second command's response can be read as the first's, and
     # the stream stays desynced until the 180s timeout fires.
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # Same-thread re-entry would deadlock on _lock (it is not reentrant) and
+    # would also read the outer command's bytes as the inner response.
+    _holder: int | None = field(default=None, repr=False)
 
     def connect(self) -> bool:
         """Connect to the Blender addon socket server"""
@@ -160,61 +258,58 @@ class BlenderConnection:
             finally:
                 self.sock = None
 
-    def receive_full_response(self, sock, buffer_size=8192):
-        """Receive the complete response, potentially in multiple chunks"""
-        chunks = []
-        # Use a consistent timeout value that matches the addon's timeout
+    def receive_full_response(self, sock, buffer_size=65536):
+        """Read one JSON value from sock.
+
+        Bytes are scanned once for the end of the top-level value. json.loads
+        runs on that slice only, so a multi-megabyte measure_batch reply is
+        linear instead of joining and parsing the buffer on every 8KB chunk.
+        JSON delimiters are ASCII, so a multibyte character split across
+        chunks is not decoded until the value is complete.
+        """
         sock.settimeout(RESPONSE_TIMEOUT)
-        
+        buf = bytearray()
+        decoder = _JsonStreamDecoder()
         try:
             while True:
                 try:
                     chunk = sock.recv(buffer_size)
-                    if not chunk:
-                        # If we get an empty chunk, the connection might be closed
-                        if not chunks:  # If we haven't received anything yet, this is an error
-                            raise Exception("Connection closed before receiving any data")
-                        break
-                    
-                    chunks.append(chunk)
-                    
-                    # Check if we've received a complete JSON object
-                    try:
-                        data = b''.join(chunks)
-                        json.loads(data.decode('utf-8'))
-                        # If we get here, it parsed successfully
-                        logger.info(f"Received complete response ({len(data)} bytes)")
-                        return data
-                    except json.JSONDecodeError:
-                        # Incomplete JSON, continue receiving
-                        continue
                 except socket.timeout:
-                    # If we hit a timeout during receiving, break the loop and try to use what we have
                     logger.warning("Socket timeout during chunked receive")
-                    if not chunks:
-                        raise  # Nothing at all: let the caller report a timeout
+                    if not buf:
+                        raise
                     break
-                except (ConnectionError, BrokenPipeError, ConnectionResetError) as e:
-                    logger.error(f"Socket connection error during receive: {str(e)}")
-                    raise  # Re-raise to be handled by the caller
-        except Exception as e:
-            logger.error(f"Error during receive: {str(e)}")
+                except (ConnectionError, BrokenPipeError, ConnectionResetError) as exc:
+                    logger.error(f"Socket connection error during receive: {exc}")
+                    raise
+                if not chunk:
+                    if not buf:
+                        raise Exception("Connection closed before receiving any data")
+                    break
+                start = len(buf)
+                buf.extend(chunk)
+                end = decoder.feed(buf, start)
+                if end is not None:
+                    payload = bytes(buf[:end])
+                    # One decode and one parse, after the scan, so a split
+                    # multibyte character is whole and a bad value still errors.
+                    json.loads(payload.decode("utf-8"))
+                    logger.info(f"Received complete response ({len(payload)} bytes)")
+                    return payload
+        except (socket.timeout, ConnectionError, BrokenPipeError, ConnectionResetError):
             raise
-            
-        # If we get here, we either timed out or broke out of the loop
-        # Try to use what we have
-        if chunks:
-            data = b''.join(chunks)
-            logger.info(f"Returning data after receive completion ({len(data)} bytes)")
-            try:
-                # Try to parse what we have
-                json.loads(data.decode('utf-8'))
-                return data
-            except json.JSONDecodeError:
-                # If we can't parse it, it's incomplete
-                raise Exception("Incomplete JSON response received")
-        else:
+        except Exception as exc:
+            logger.error(f"Error during receive: {exc}")
+            raise
+        if not buf:
             raise Exception("No data received")
+        try:
+            text = buf.decode("utf-8")
+            json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise Exception("Incomplete JSON response received") from exc
+        logger.info(f"Returning data after receive completion ({len(buf)} bytes)")
+        return bytes(buf)
 
     def send_command(self, command_type: str, params: Dict[str, Any] = None, read_only: bool = False) -> Dict[str, Any]:
         """Send a command to Blender and return the response.
@@ -224,14 +319,23 @@ class BlenderConnection:
         """
         # Hold the lock across send+receive: the response is matched to the
         # command purely by ordering on the stream, so overlapping calls would
-        # hand each other's responses back.
+        # hand each other's responses back. A same-thread re-entry deadlocks
+        # that lock; fail it instead of hanging the stdio session.
+        holder = threading.get_ident()
+        if self._holder == holder:
+            raise RuntimeError(
+                "Re-entrant Blender command on the same connection. "
+                "Wait for the in-flight response before sending another command."
+            )
         with self._lock:
+            self._holder = holder
             # The Viewport app watches these to recapture once Blender goes quiet.
             viewport_store.command_started()
             try:
                 return self._send_command_locked(command_type, params)
             finally:
                 viewport_store.command_finished("observe" if read_only else command_type)
+                self._holder = None
 
     def _send_command_locked(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
         if not self.sock and not self.connect():
@@ -243,8 +347,11 @@ class BlenderConnection:
         }
 
         try:
-            # Log the command being sent
-            logger.info(f"Sending command: {command_type} with params: {params}")
+            # Params can be large (mesh batches). Logging them fills stderr and
+            # can stall a stdio client that is waiting on stdout.
+            logger.info("Sending command: %s", command_type)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("params %s", repr(params)[:400])
             
             # Send the command
             self.sock.sendall(json.dumps(command).encode('utf-8'))
@@ -379,10 +486,12 @@ files and cost the user money or Premium credits.
 Parts that must hit numbers: lock_spec before building, then verify_spec with no spec
 argument and printability. inspect, check_fit, and views (fixed orthographic poses,
 no grid) are the measurements. repair_mesh refuses a repair that changes size or volume.
-Imported bodywork: normalize_scene to real metres, inspect_parts for panels, then
-deform_lattice or edit_panel on the existing shell and loft_profile for spoilers,
-splitters, and ducts. Do not bolt on an unblended box. compare_views checks silhouette
-and surface flow."""
+Imported meshes: normalize_scene to real metres, then inspect_parts. Work one
+active zone at a time and edit only its allowlist, from the cropped reference.
+verify_spec checks frozen-object invariants first. compare_views, with ref_crop
+and the zone camera, checks silhouette. views or look zoom out when that crop
+misses proportions. request_scope_change proposes another zone. Do not add
+objects the reference does not show."""
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
@@ -831,6 +940,11 @@ async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -
         # Get the global connection
         blender = get_blender_connection()
         result = blender.send_command("execute_code", {"code": code})
+        created = result.get("zone_new_objects") if isinstance(result, dict) else None
+        if isinstance(created, list):
+            from .verification import note_zone_mutation
+
+            note_zone_mutation(created=[item for item in created if isinstance(item, str)])
         return f"Code executed successfully: {result.get('result', '')}"
     except Exception as e:
         logger.error(f"Error executing code: {str(e)}")
@@ -2521,6 +2635,40 @@ register_bodywork_tools(
     addon_lacks=_addon_lacks,
     missing_feature=missing_feature,
 )
+
+
+def install_zone_banner(mcp_server) -> None:
+    """Append the active-zone line to every tool result the client receives."""
+    from mcp.types import CallToolRequest
+
+    handlers = mcp_server._mcp_server.request_handlers
+    call_handler = handlers.get(CallToolRequest)
+    if call_handler is None:
+        return
+
+    async def with_banner(request):
+        response = await call_handler(request)
+        try:
+            from .verification import active_zone_banner
+
+            line = active_zone_banner()
+            result = getattr(response, "root", None)
+            if not line or result is None or not hasattr(result, "content"):
+                return response
+            texts = [block for block in result.content if isinstance(block, TextContent)]
+            if texts:
+                if line not in texts[-1].text:
+                    texts[-1].text = texts[-1].text.rstrip() + "\n" + line
+            else:
+                result.content.append(TextContent(type="text", text=line))
+        except Exception as exc:
+            logger.debug("Active-zone banner skipped: %s", exc)
+        return response
+
+    handlers[CallToolRequest] = with_banner
+
+
+install_zone_banner(mcp)
 
 
 # MCP Apps and OpenAI extensions. Tools marked visibility ["app"] are called by

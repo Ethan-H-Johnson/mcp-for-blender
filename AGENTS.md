@@ -12,63 +12,70 @@ Keep spec authoring separate from building.
 
 A builder that calls `lock_spec` with a different document gets `specification_drift`. The original spec stays in force. There is no unlock. A new task uses a new `job_id`. Restarting the MCP server does not clear a lock; locks live in `~/.config/mcp-for-blender/spec-locks.json` (or `BLENDER_MCP_SPEC_LOCK_DIR`).
 
-Completion is valid only for the author's `job_id` and `spec_hash`. A new `job_id` is a different contract.
+Work one active zone at a time. Every edit comes from that zone's cropped reference. `request_scope_change` records a proposal to leave the zone. It does not rewrite the lock.
 
 ## Loop
 
-1. Author `lock_spec` with assertions `{object, metric, op, value, tol}` and relations (`clearance`, `contact`, `no_floating`). Values are Blender units, the same numbers `inspect` returns.
-2. Builder `checkpoint` before a risky boolean or a stack of edits.
-3. Builder edits, then `verify_spec` (no spec argument) and `printability`.
-4. If the gate is not `pass`, or printability reports a non-manifold mesh, a fit failure, or thin walls the spec cares about: `restore` the checkpoint and try a different edit.
-5. Stop after **3** failed verify/printability cycles. Report the measured values and the failing assertions. Do not keep rewriting the spec to make the gate pass.
-6. Critic, on the same `job_id`:
+1. Author `lock_spec` with assertions `{object, metric, op, value, tol}` and relations (`clearance`, `contact`, `no_floating`). A multi-part job also passes an ordered `zones` queue. Values are Blender units, the same numbers `inspect` returns.
+2. The server arms the first zone: it checkpoints the scene and hashes every frozen object. The active-zone line on each tool result is the allowlist.
+3. Builder edits only names that match the active zone. `normalize_scene` happens before the first zone is armed.
+4. Per zone, climb the verification ladder:
+   - **Tier 1.** `verify_spec` (no spec argument) checks frozen-object hashes, the new-object budget, and manifold or seam counts against the armed baseline.
+   - **Tier 2.** `compare_views` frames that zone beside `ref_crop` of the reference, from the zone camera. `estimate_depth` adds flare and recess when the depth extra is installed.
+   - **Tier 3.** `views` or `look` zoom out across neighboring zones when the crop misses proportions or the camera fails.
+5. A tier-1 frozen-object failure restores the zone checkpoint. Other failures name that checkpoint so the builder can `restore` it. Stop after **3** failed cycles. Report the measured values. Do not rewrite the spec.
+6. A passing zone is signed off and the next zone is armed. Completion is the author's `job_id` and `spec_hash` with every zone signed off.
+7. Critic, on the same `job_id`:
    - `views` for `front`, `right`, `top`, `isometric`, and the section presets (or `preset="all"`).
    - Read the camera `location`, `rotation_euler_xyz_deg`, `direction`, and `ortho_scale` that come back with each image. The images have no grid overlay.
    - `inspect` and `check_fit` for the numbers, and `verify_spec` to confirm `spec_hash` matches the author's hash and `gate` is `pass`.
    - Reject the part if the pictures disagree with the measured values, even when the gate is green.
 
-`gate` is `pass` only when every assertion and relation passes. `drift` and `unlocked` are not success.
+`gate` is `pass` only when every assertion, relation, and active-zone invariant passes. `drift` and `unlocked` are not success.
 
 ## Tools, briefly
 
 | Tool | Use |
 |---|---|
 | `inspect(obj)` | World AABB, oriented box, dimensions, volume, shells, non-manifold / boundary / degenerate / self-intersection counts, outward normals, minimum wall-thickness estimate. |
-| `lock_spec` / `verify_spec` | Lock once. Grade the lock. Do not resubmit a rewritten spec. |
+| `lock_spec` / `verify_spec` | Lock once. Grade the lock, including the active zone. Do not resubmit a rewritten spec. |
+| `request_scope_change(zone, reason)` | Record a proposal to leave the active zone. The locked document stays as written. |
 | `check_fit(a, b)` | Interference, overlap volume, minimum distance, contact area, containment, directional gap. |
-| `csg` | Watertight operands only. MANIFOLD solver when Blender has it, else EXACT. A failed op leaves the scene unchanged. |
-| `checkpoint` / `restore` | Roll back a failed attempt, including objects created after the snapshot. |
+| `csg` | Watertight operands only. MANIFOLD solver when Blender has it, else EXACT. A failed op leaves the scene unchanged. New objects must be declared on the active zone. |
+| `checkpoint` / `restore` | Roll back a failed attempt, including objects created after the snapshot. Zone arm keeps its own checkpoint. |
 | `printability(obj, process, orientation)` | Manifold, shells, overhang area above 45° (face indices included), bed contact, thin walls, build-volume fit. Millimetres. Optional PrusaSlicer dry run. |
 | `repair_mesh` | Weld, outward normals, small holes. Rejected if dimensions or volume move past tolerance. |
-| `views(preset)` | Fixed orthographic cameras and cross-sections, with pose metadata. |
-| `normalize_scene` | Uniform scale to a real-world length. Bakes scale so bevels and falloffs are metres. |
-| `inspect_parts` | Multi-mesh zones, materials, quad/tri counts, bounds, and symmetry pairs. |
-| `deform_lattice` | Lattice FFD on existing panels, with X symmetry. Wide fenders, bumpers, hoods, rooflines. |
-| `edit_panel` | Proportional edit of a region, plus shrinkwrap and non-destructive smoothing. |
-| `loft_profile` | Lofted spoilers, splitters, ducts, sideblades. Not an extruded box. |
-| `compare_views` | Clay, matcap, or solid-plus-wire cameras, plus an optional reference contact sheet. |
+| `views(preset)` | Fixed orthographic cameras and cross-sections, with pose metadata. Tier 3 when a crop is not enough. |
+| `normalize_scene` | Uniform scale to a real-world length, before any zone is armed. Returns a short summary unless `verbose` is true. |
+| `inspect_parts` | Zones, materials, bounds, and symmetry counts. `limit` caps the list. `detail="summary"` is the default. |
+| `deform_lattice` | Lattice FFD on existing panels in the active zone, with X symmetry. |
+| `edit_panel` | Proportional edit of a region on an allowed panel, plus shrinkwrap and non-destructive smoothing. |
+| `loft_profile` | A lofted surface between sections. The object name must be listed in `allowed_new_objects`. |
+| `compare_views` | Clay, matcap, or solid-plus-wire from a preset or a matched camera. `ref_crop` and `target_bbox` put the reference crop beside that zone. |
+| `estimate_depth` | Blender Z-depth from the matched camera, plus a reference depth delta when the `depth` extra is installed. |
 
 `check_fit` uses manifold3d and trimesh when those packages import in the MCP server. Otherwise it uses Blender. The result names the engine. Do not treat the two engines as interchangeable beyond the tolerance already in the spec.
 
-## Organic bodywork
+## One zone at a time
 
-Imported meshes (a stock car GLB, for example) often arrive at a few centimetres and as hundreds of separate objects. Bounding-box checks will pass a cube glued to the bumper. That is not a body panel.
+Imported meshes often arrive at a few centimetres and as hundreds of separate objects. Bounding-box checks will pass a new box glued to the shell. That is not a finished panel.
 
-1. `normalize_scene` first, to a real length in metres (`target_length_m` or `scale_factor`), with scale applied. Optionally ground z and center X/Y. Bevels, solidify, and lattice offsets after this are metres.
-2. `inspect_parts` and edit the named meshes for the fenders, bumpers, hood, sideblades, and glass. Do not guess from the first ten scene objects.
-3. Reshape those panels with `deform_lattice` and `edit_panel`. Build spoilers, splitters, diffusers, intakes, and ducts with `loft_profile`.
-4. Checkpoint before a lattice apply, a proportional edit, or a loft you may throw away.
-5. `compare_views` (clay or `solid_wire`, and the concept image when one was given) must agree with the silhouette and the surface flow. `views` and `verify_spec` still judge the numbers.
+1. `normalize_scene` first, to a real length in metres (`target_length_m` or `scale_factor`), with scale applied. Optionally ground z and center X/Y.
+2. `inspect_parts` names the meshes. The spec's `target_objects` are those names or globs.
+3. Edit the active zone with `deform_lattice` and `edit_panel`. A new surface from `loft_profile` is allowed only when `allowed_new_objects` names it.
+4. Climb the ladder: invariants, then the cropped `compare_views` / `estimate_depth` check, then `views` or `look` if the crop is the wrong scale.
+5. Checkpoint before a lattice apply, a proportional edit, or a loft you may throw away. The zone checkpoint is the one `verify_spec` restores after a frozen-object violation.
 
-A raw cube, cylinder, or unblended box used as a spoiler, skirt, splitter, chin, or bumper is not a finished panel. Those parts are deformations of the existing shell or lofted surfaces that meet it.
+A raw cube, cylinder, or unblended box is not a finished panel. Change the existing shell, or loft a surface that meets it, and only where the cropped reference shows the change.
 
 ## Do not
 
+- Do not edit a frozen object or create an object the active zone did not declare. Call `request_scope_change` instead.
 - Do not voxel-remesh, decimate, or run an automatic "fix mesh" that is not `repair_mesh`.
 - Do not treat `repair_mesh` with `accepted: false` as a fix. The mesh was left unchanged.
 - Do not apply a boolean that `csg` refused. The operands are not manifold; repair them conservatively or rebuild them.
 - Do not hide a failed `verify_spec` by locking a looser spec under a new `job_id` and reporting that hash. The critic checks the author's hash.
 - Do not judge a render that has no pose metadata. `views` attaches the camera. `look` is still available for other shading, but it is not the measurement view.
-- Do not bolt an unblended primitive onto a body shell and call it a fender, bumper, spoiler, splitter, skirt, or duct. Normalize scale, then `deform_lattice` / `edit_panel` / `loft_profile`.
+- Do not bolt an unblended primitive onto the shell. Normalize scale, then `deform_lattice` / `edit_panel` / `loft_profile` inside the active zone.
 - Do not run a lattice, bevel, or solidify on an imported mesh that is still at centimetre scale. `normalize_scene` first.
-- Do not treat `compare_views` as a substitute for `views` or `verify_spec`. Clay and wire frames judge surface flow; the orthographic measurement views and the locked spec judge the numbers.
+- Do not treat `compare_views` or `estimate_depth` as a substitute for `views` or `verify_spec`. The cropped frames judge surface flow. The orthographic measurement views and the locked spec judge the numbers.

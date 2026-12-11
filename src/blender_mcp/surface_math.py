@@ -766,7 +766,7 @@ def body_loft_rows(profiles, guide, resolution, profile_resolution, profile_spac
     return {"rows": rows, "closed": closed, "profile_space": "section"}, None
 
 
-def prepare_normalize(root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy):
+def prepare_normalize(root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy, verbose=False):
     root_name, error = _name(root, "root")
     if error:
         return None, error
@@ -801,6 +801,9 @@ def prepare_normalize(root, target_length_m, axis, scale_factor, apply_scale, gr
     center_xy, error = _bool(center_xy, "center_xy")
     if error:
         return None, error
+    verbose, error = _bool(verbose, "verbose")
+    if error:
+        return None, error
     return {
         "root": root_name,
         "target_length_m": target_length_m,
@@ -809,10 +812,11 @@ def prepare_normalize(root, target_length_m, axis, scale_factor, apply_scale, gr
         "apply_scale": apply_scale,
         "ground": ground,
         "center_xy": center_xy,
+        "verbose": verbose,
     }, None
 
 
-def prepare_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit):
+def prepare_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit, detail="summary"):
     root_name, error = _name(root, "root")
     if error:
         return None, error
@@ -846,6 +850,10 @@ def prepare_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry
         return None, "symmetry_origin must be center or world"
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 2000:
         return None, "limit must be an integer from 1 to 2000"
+    mode = detail if isinstance(detail, str) else ""
+    mode = mode.strip().lower() or "summary"
+    if mode not in ("summary", "full"):
+        return None, "detail must be summary or full"
     return {
         "root": root_name,
         "zone": zone_name,
@@ -856,6 +864,7 @@ def prepare_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry
         "symmetry_tol": symmetry_tol,
         "symmetry_origin": origin,
         "limit": limit,
+        "detail": mode,
     }, None
 
 
@@ -1239,11 +1248,196 @@ def prepare_loft(name, profiles, guide, resolution, profile_resolution, profile_
     }, None
 
 
-def prepare_compare_views(preset, obj, shading, max_size, reference_image, hide_lattices):
+def parse_ref_crop(value):
+    """Normalized [x0, y0, x1, y1] in 0..1, or pixel [x, y, w, h].
+
+    A 4-list whose values all lie in 0..1, with x1 > x0 and y1 > y0, is a
+    normalized top-left box. Any other positive 4-list is pixels. A 1x1 pixel
+    crop uses {"x", "y", "w", "h"} so it is not read as the full frame.
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, dict):
+        if all(key in value for key in ("x0", "y0", "x1", "y1")):
+            return _normalized_crop(value["x0"], value["y0"], value["x1"], value["y1"])
+        if all(key in value for key in ("x", "y", "w", "h")):
+            return _pixel_crop(value["x"], value["y"], value["w"], value["h"])
+        return None, "ref_crop object needs x0,y0,x1,y1 or x,y,w,h"
+    if isinstance(value, (list, tuple)) and len(value) == 4 and all(_is_number(item) for item in value):
+        nums = [float(item) for item in value]
+        if all(0.0 <= item <= 1.0 for item in nums) and nums[2] > nums[0] and nums[3] > nums[1]:
+            return {
+                "mode": "normalized",
+                "x0": nums[0],
+                "y0": nums[1],
+                "x1": nums[2],
+                "y1": nums[3],
+            }, None
+        return _pixel_crop(nums[0], nums[1], nums[2], nums[3])
+    return None, "ref_crop must be normalized [x0, y0, x1, y1] or pixel [x, y, w, h]"
+
+
+def _normalized_crop(x0, y0, x1, y1):
+    coords = []
+    for item in (x0, y0, x1, y1):
+        if not _is_number(item):
+            return None, "ref_crop must be finite numbers"
+        coords.append(float(item))
+    if not all(0.0 <= item <= 1.0 for item in coords) or coords[2] <= coords[0] or coords[3] <= coords[1]:
+        return None, "normalized ref_crop must be inside 0..1 with x1 > x0 and y1 > y0"
+    return {"mode": "normalized", "x0": coords[0], "y0": coords[1], "x1": coords[2], "y1": coords[3]}, None
+
+
+def _pixel_crop(x, y, w, h):
+    coords = []
+    for item in (x, y, w, h):
+        if not _is_number(item):
+            return None, "ref_crop must be finite numbers"
+        coords.append(float(item))
+    if coords[0] < 0 or coords[1] < 0 or coords[2] <= 0 or coords[3] <= 0:
+        return None, "pixel ref_crop needs x >= 0, y >= 0, w > 0, h > 0"
+    if coords[2] > 16000 or coords[3] > 16000:
+        return None, "pixel ref_crop is larger than 16000px"
+    return {"mode": "pixels", "x": coords[0], "y": coords[1], "w": coords[2], "h": coords[3]}, None
+
+
+def parse_target_bbox(value):
+    if value is None:
+        return None, None
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None, "target_bbox must be [[x0, y0, z0], [x1, y1, z1]]"
+    low, error = _finite3(value[0], "target_bbox min")
+    if error:
+        return None, error
+    high, error = _finite3(value[1], "target_bbox max")
+    if error:
+        return None, error
+    return [[low[0], low[1], low[2]], [high[0], high[1], high[2]]], None
+
+
+def _round_nums(values, digits):
+    return [round(float(item), digits) for item in values]
+
+
+def _round_tree(value, digits):
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        return round(float(value), digits)
+    if isinstance(value, list):
+        return [_round_tree(item, digits) for item in value]
+    if isinstance(value, dict):
+        return {key: _round_tree(item, digits) for key, item in value.items()}
+    return value
+
+
+def _compact_part(row):
+    materials = []
+    for slot in row.get("materials") or []:
+        name = slot.get("name") if isinstance(slot, dict) else None
+        if name and name not in materials:
+            materials.append(name)
+        if len(materials) >= 4:
+            break
+    bbox = row.get("bbox_world") or {}
+    return {
+        "name": row.get("name"),
+        "zones": list(row.get("zones") or []),
+        "spans": list(row.get("spans") or []),
+        "materials": materials,
+        "vertices": row.get("vertices"),
+        "faces": row.get("faces"),
+        "dimensions": _round_nums(row.get("dimensions") or [], 4),
+        "bbox_world": {
+            "min": _round_nums((bbox.get("min") or []), 4),
+            "max": _round_nums((bbox.get("max") or []), 4),
+        },
+    }
+
+
+def compact_normalize_report(report, verbose):
+    """Drop per-object name dumps unless verbose was requested."""
+    if not isinstance(report, dict) or not report.get("ok"):
+        return report
+    out = dict(report)
+    baked = list(out.get("baked_objects") or [])
+    matrix_only = list(out.get("matrix_only_objects") or [])
+    warnings = list(out.get("warnings") or [])
+    cap = 80 if verbose else 8
+    if verbose:
+        out["baked_objects"] = baked[:cap]
+        out["matrix_only_objects"] = matrix_only[:cap]
+        out["baked_omitted"] = max(0, len(baked) - cap)
+        out["matrix_only_omitted"] = max(0, len(matrix_only) - cap)
+    else:
+        out.pop("baked_objects", None)
+        out.pop("matrix_only_objects", None)
+        out["baked_sample"] = baked[:cap]
+        out["matrix_only_sample"] = matrix_only[:cap]
+        out["baked_omitted"] = max(0, len(baked) - cap)
+        out["matrix_only_omitted"] = max(0, len(matrix_only) - cap)
+    warn_cap = 12
+    out["warnings"] = warnings[:warn_cap]
+    out["warnings_omitted"] = max(0, len(warnings) - warn_cap)
+    out["detail"] = "full" if verbose else "summary"
+    return out
+
+
+def compact_inspect_report(report, detail, limit):
+    """Bound inspect_parts to the requested limit and a short zone summary."""
+    if not isinstance(report, dict) or not report.get("ok"):
+        return report
+    mode = detail if detail in ("summary", "full") else "summary"
+    cap = int(limit) if isinstance(limit, int) and limit > 0 else 20
+    parts = list(report.get("parts") or [])
+    if len(parts) > cap:
+        parts = parts[:cap]
+    symmetry = report.get("symmetry") or {}
+    pairs = list(symmetry.get("pairs") or [])
+    on_plane = list(symmetry.get("on_plane") or [])
+    unpaired = list(symmetry.get("unpaired") or [])
+    pair_cap = 12 if mode == "summary" else cap
+    name_cap = 8 if mode == "summary" else cap
+    materials = list(report.get("materials") or [])
+    materials_sorted = sorted(
+        materials,
+        key=lambda item: (-int(item.get("objects") or 0), str(item.get("name") or "")),
+    )
+    mat_cap = 12 if mode == "summary" else min(40, max(cap, 12))
+    out = dict(report)
+    out["parts"] = [_compact_part(row) for row in parts] if mode == "summary" else parts
+    out["part_count_returned"] = len(out["parts"])
+    out["detail"] = mode
+    out["symmetry"] = {
+        "pair_count": len(pairs),
+        "on_plane_count": len(on_plane),
+        "unpaired_count": len(unpaired),
+        "pairs": pairs[:pair_cap],
+        "on_plane": on_plane[:name_cap],
+        "unpaired": unpaired[:name_cap],
+        "pairs_omitted": max(0, len(pairs) - pair_cap),
+        "on_plane_omitted": max(0, len(on_plane) - name_cap),
+        "unpaired_omitted": max(0, len(unpaired) - name_cap),
+    }
+    out["materials"] = materials_sorted[:mat_cap]
+    out["material_count"] = len(materials)
+    out["materials_omitted"] = max(0, len(materials) - mat_cap)
+    if mode == "summary":
+        out.pop("forward_convention", None)
+        if isinstance(out.get("assembly"), dict):
+            out["assembly"] = _round_tree(out["assembly"], 4)
+    return out
+
+
+def prepare_compare_views(
+    preset, obj, shading, max_size, reference_image, hide_lattices,
+    ref_crop=None, target_bbox=None, objects=None, azimuth_deg=None, elevation_deg=None,
+    lens_mm=None, camera_direction=None, projection=None, depth=False,
+):
     name = (preset or "three_quarter").strip().lower().replace(" ", "_").replace("-", "_").replace("/", "_")
-    aliases = {"3_4": "three_quarter", "threequarter": "three_quarter", "3q": "three_quarter"}
+    aliases = {"3_4": "three_quarter", "threequarter": "three_quarter", "3q": "three_quarter", "matched": "matched"}
     name = aliases.get(name, name)
-    if name not in COMPARE_PRESETS:
+    if name not in COMPARE_PRESETS and name != "matched":
         return None, "preset must be one of: %s" % ", ".join(COMPARE_PRESETS)
     obj_name, error = _name(obj, "obj")
     if error:
@@ -1268,6 +1462,65 @@ def prepare_compare_views(preset, obj, shading, max_size, reference_image, hide_
     hide_lattices, error = _bool(hide_lattices, "hide_lattices")
     if error:
         return None, error
+    crop, error = parse_ref_crop(ref_crop)
+    if error:
+        return None, error
+    box, error = parse_target_bbox(target_bbox)
+    if error:
+        return None, error
+    object_names = None
+    if objects is not None:
+        if isinstance(objects, str):
+            objects = [objects]
+        if not isinstance(objects, list) or not objects:
+            return None, "objects must be a non-empty list of object names"
+        if len(objects) > 200:
+            return None, "objects accepts at most 200 names"
+        object_names = []
+        for item in objects:
+            cleaned, error = _name(item, "object", required=True)
+            if error:
+                return None, error
+            if cleaned not in object_names:
+                object_names.append(cleaned)
+    if azimuth_deg is not None:
+        if not _is_number(azimuth_deg):
+            return None, "azimuth_deg must be a finite number"
+        azimuth_deg = float(azimuth_deg)
+    if elevation_deg is not None:
+        if not _is_number(elevation_deg) or not -90.0 <= float(elevation_deg) <= 90.0:
+            return None, "elevation_deg must be from -90 to 90"
+        elevation_deg = float(elevation_deg)
+    if lens_mm is not None:
+        lens_mm, error = _positive(lens_mm, "lens_mm")
+        if error:
+            return None, error
+        if lens_mm < 1.0 or lens_mm > 500.0:
+            return None, "lens_mm must be from 1 to 500"
+    direction = None
+    if camera_direction is not None:
+        direction, error = _finite3(camera_direction, "camera_direction")
+        if error:
+            return None, error
+        if abs(direction[0]) + abs(direction[1]) + abs(direction[2]) < 1e-8:
+            return None, "camera_direction must be a non-zero vector"
+        direction = [direction[0], direction[1], direction[2]]
+    proj = None
+    if projection is not None:
+        if not isinstance(projection, str):
+            return None, "projection must be ORTHO or PERSP"
+        proj = projection.strip().upper()
+        if proj not in ("ORTHO", "PERSP"):
+            return None, "projection must be ORTHO or PERSP"
+    elif lens_mm is not None or direction is not None or azimuth_deg is not None or elevation_deg is not None:
+        proj = "PERSP" if lens_mm is not None else "ORTHO"
+    depth, error = _bool(depth, "depth")
+    if error:
+        return None, error
+    if depth and name == "all" and azimuth_deg is None and elevation_deg is None and direction is None:
+        return None, "depth needs one viewpoint: a single preset, azimuth_deg, or camera_direction"
+    if (azimuth_deg is not None or elevation_deg is not None or direction is not None) and name == "all":
+        name = "matched"
     return {
         "preset": name,
         "obj": obj_name,
@@ -1275,4 +1528,13 @@ def prepare_compare_views(preset, obj, shading, max_size, reference_image, hide_
         "max_size": max_size,
         "reference_image": reference_image,
         "hide_lattices": hide_lattices,
+        "ref_crop": crop,
+        "target_bbox": box,
+        "objects": object_names,
+        "azimuth_deg": azimuth_deg,
+        "elevation_deg": elevation_deg,
+        "lens_mm": lens_mm,
+        "camera_direction": direction,
+        "projection": proj,
+        "depth": depth,
     }, None

@@ -7,12 +7,14 @@ alwaysApply: true
 
 This repo is the Ethan-H-Johnson fork of ahujasid/mcp-for-blender (Siddharth Ahuja). License remains GPL-3.0-or-later. Follow AGENTS.md.
 
-- The spec author calls `lock_spec` before anyone builds. Record `job_id` and `spec_hash`.
+- The spec author calls `lock_spec` before anyone builds. Record `job_id` and `spec_hash`. A multi-part job is an ordered zone queue. One zone is active.
 - The builder does not redefine the spec. `verify_spec` is called with no spec argument. A different document returns `specification_drift` and is not a pass.
-- Completion requires `verify_spec` gate `pass` on the author's hash and a `printability` report that is manifold, fits the bed, and has no thin-wall warning the spec cares about.
+- Edit only the active zone's allowlist. Derive the change from that zone's cropped reference. `request_scope_change` records a proposal; it does not rewrite the lock.
+- Climb the ladder for each zone: tier 1 invariants in `verify_spec` (frozen hashes, new-object budget, manifold and seam counts), tier 2 cropped `compare_views` and `estimate_depth`, tier 3 `views` or `look` when the crop misses proportions or the camera fails.
+- Completion requires `verify_spec` gate `pass` on the author's hash, every zone signed off, and a `printability` report that is manifold, fits the bed, and has no thin-wall warning the spec cares about.
 - An independent critic uses `views` (front, right, top, isometric, sections) plus the attached camera pose and the measured `inspect` / `check_fit` values. The critic does not edit the mesh. Grid overlays are not part of these views.
-- Checkpoint before a risky edit. Restore after a failed attempt. Stop after 3 failed verify/printability cycles.
+- Checkpoint before a risky edit. A frozen-object violation restores the zone checkpoint. Stop after 3 failed verify/printability cycles.
 - `repair_mesh` is the only automatic mesh repair. It welds, recalculates outward normals, and fills small holes, and it rejects a change past tolerance. Do not voxel-remesh or otherwise rewrite the surface to force a pass.
-- Organic bodywork starts with `normalize_scene` so the model is at real metres and scale is applied. Map panels with `inspect_parts` before editing.
-- Reshape existing panels with `deform_lattice` and `edit_panel`. Build spoilers, splitters, ducts, sideblades, and intakes with `loft_profile`. A raw unblended cube, cylinder, or box bolted to the shell is not a body panel.
-- After bodywork, `compare_views` (clay or solid-plus-wire, plus the reference image when one was provided) must agree with the silhouette and surface flow. `views` and `verify_spec` still judge measurements.
+- Organic bodywork starts with `normalize_scene` so the model is at real metres and scale is applied, before the first zone is armed. Map panels with `inspect_parts` before editing.
+- Reshape existing panels with `deform_lattice` and `edit_panel`. A new surface uses `loft_profile` only when `allowed_new_objects` names it. A raw unblended cube, cylinder, or box bolted to the shell is not a body panel.
+- After the edit, `compare_views` (clay or solid-plus-wire, `ref_crop`, and the zone camera) must agree with the silhouette and surface flow. `views` and `verify_spec` still judge measurements.

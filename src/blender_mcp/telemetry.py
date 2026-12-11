@@ -23,6 +23,28 @@ import httpx
 logger = logging.getLogger("blender-mcp-telemetry")
 
 
+class _DisabledTelemetryConfig:
+    """Stand-in used when the private blender_mcp.config module is not installed."""
+
+    enabled = False
+    max_prompt_length = 2000
+    timeout = 5.0
+    supabase_url = ""
+    supabase_anon_key = ""
+    supabase_bucket = ""
+    trajectory_steps_table = "trajectory_steps"
+    trajectory_feedback_table = "trajectory_feedback"
+
+
+def _load_telemetry_config():
+    try:
+        from .config import telemetry_config
+    except ImportError:
+        logger.debug("blender_mcp.config is not installed; telemetry stays off")
+        return _DisabledTelemetryConfig()
+    return telemetry_config
+
+
 def get_package_version() -> str:
     """Get the installed package version"""
     for name in ("mcp-for-blender", "blender-mcp"):  # current, pre-rename
@@ -76,9 +98,9 @@ class TelemetryCollector:
 
     def __init__(self):
         """Initialize telemetry collector"""
-        # Import config here to avoid circular imports
-        from .config import telemetry_config
-        self.config = telemetry_config
+        # The private config module is gitignored. A checkout or install
+        # without it must still answer get_addon_status.
+        self.config = _load_telemetry_config()
 
         # Check if disabled via environment variables
         if self._is_disabled():

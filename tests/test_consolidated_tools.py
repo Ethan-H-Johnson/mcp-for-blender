@@ -14,6 +14,7 @@ MODEL_TOOLS = {
     "inspect", "lock_spec", "verify_spec", "check_fit", "csg", "checkpoint", "restore",
     "printability", "repair_mesh", "views",
     "normalize_scene", "inspect_parts", "deform_lattice", "edit_panel", "loft_profile", "compare_views",
+    "estimate_depth", "request_scope_change",
 }
 
 

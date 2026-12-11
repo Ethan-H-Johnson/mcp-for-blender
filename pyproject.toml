@@ -26,6 +26,12 @@ verify = [
     "scipy>=1.11",
     "rtree>=1.0",
 ]
+depth = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "torch>=2.2",
+    "transformers>=4.46",
+]
 
 [project.scripts]
 mcp-for-blender = "blender_mcp.server:main"

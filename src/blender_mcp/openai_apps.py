@@ -237,6 +237,13 @@ def viewport_html() -> str:
 # the scene version, which tells an open Viewport app to capture again.
 SCENE_CHANGING_COMMANDS = frozenset({
     "execute_code",
+    "csg",
+    "restore",
+    "repair_mesh",
+    "normalize_scene",
+    "deform_lattice",
+    "edit_panel",
+    "loft_profile",
     "set_texture",
     "download_polyhaven_asset",
     "download_sketchfab_model",
