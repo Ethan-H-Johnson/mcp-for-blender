@@ -49,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 20
+ADDON_PROTOCOL_VERSION = 21
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -3284,6 +3284,2928 @@ def _geom_one_view(name, eye_dir, up_dir, section_axis, targets, depsgraph, spac
         _geom_delete_object(camera)
 
 
+
+# Pure helpers duplicated from src/blender_mcp/surface_math.py so the
+# installed addon stays one file. tests/test_bodywork.py asserts they match.
+# BEGIN surface_math
+AXES = ("x", "y", "z", "longest")
+FORWARD_AXES = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
+ZONES = ("all", "front", "rear", "left", "right", "top", "bottom", "custom")
+INTERPOLATIONS = ("KEY_BSPLINE", "KEY_CATMULL_ROM", "KEY_LINEAR", "KEY_CARDINAL")
+TRANSFORMS = ("translate", "scale", "inset", "bevel", "extrude", "none")
+FALLOFFS = ("SMOOTH", "SPHERE", "ROOT", "INVERSE_SQUARE", "LINEAR", "SHARP", "CONSTANT")
+SHRINKWRAP_METHODS = ("NEAREST_SURFACEPOINT", "PROJECT", "NEAREST_VERTEX", "TARGET_PROJECT")
+COMPARE_PRESETS = ("three_quarter", "hero", "side", "left", "front", "rear", "top", "all")
+COMPARE_SHADING = ("clay", "matcap", "wire", "solid_wire")
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tga", ".tif", ".tiff", ".exr")
+_AXIS_INDEX = {"x": 0, "y": 1, "z": 2}
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _finite3(value, name):
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        return None, "%s must be three numbers" % name
+    out = []
+    for item in value:
+        if not _is_number(item):
+            return None, "%s must be three finite numbers" % name
+        out.append(float(item))
+    return (out[0], out[1], out[2]), None
+
+
+def _optional_finite3(value, name):
+    if value is None:
+        return None, None
+    return _finite3(value, name)
+
+
+def _positive(value, name):
+    if not _is_number(value) or float(value) <= 0:
+        return None, "%s must be a positive number" % name
+    return float(value), None
+
+
+def _non_negative(value, name):
+    if not _is_number(value) or float(value) < 0:
+        return None, "%s must be zero or a positive number" % name
+    return float(value), None
+
+
+def _bool(value, name):
+    if not isinstance(value, bool):
+        return None, "%s must be a boolean" % name
+    return value, None
+
+
+def _name(value, name, required=False):
+    if value is None:
+        if required:
+            return None, "%s is required" % name
+        return None, None
+    if not isinstance(value, str) or not value.strip():
+        return None, "%s must be an object name" % name
+    text = value.strip()
+    if len(text) > 255:
+        return None, "%s is too long" % name
+    return text, None
+
+
+def bounds_report(bounds_min, bounds_max, unit_scale):
+    dims = tuple(bounds_max[i] - bounds_min[i] for i in range(3))
+    center = tuple(0.5 * (bounds_min[i] + bounds_max[i]) for i in range(3))
+    unit = float(unit_scale)
+    return {
+        "min": [bounds_min[0], bounds_min[1], bounds_min[2]],
+        "max": [bounds_max[0], bounds_max[1], bounds_max[2]],
+        "center": [center[0], center[1], center[2]],
+        "dimensions": [dims[0], dims[1], dims[2]],
+        "dimensions_m": [dims[0] * unit, dims[1] * unit, dims[2] * unit],
+    }
+
+
+def body_scale_plan(bounds_min, bounds_max, axis, target_length_m, scale_factor, unit_scale, ground, center_xy):
+    """Uniform scale about the world origin, then an optional ground/center shift.
+
+    new_point = offset + factor * old_point. factor is chosen so the chosen
+    axis length, times the scene unit scale, equals target_length_m.
+    """
+    if not _is_number(unit_scale) or float(unit_scale) <= 0:
+        return {"ok": False, "error": "scene unit scale must be a positive number"}
+    unit = float(unit_scale)
+    chosen = (axis or "x").strip().lower()
+    if chosen == "max":
+        chosen = "longest"
+    if chosen not in AXES:
+        return {"ok": False, "error": "axis must be one of: %s" % ", ".join(AXES)}
+    if target_length_m is not None and scale_factor is not None:
+        return {"ok": False, "error": "pass target_length_m or scale_factor, not both"}
+    if target_length_m is None and scale_factor is None:
+        return {"ok": False, "error": "pass target_length_m or scale_factor"}
+    try:
+        low = tuple(float(bounds_min[i]) for i in range(3))
+        high = tuple(float(bounds_max[i]) for i in range(3))
+    except (TypeError, ValueError, IndexError):
+        return {"ok": False, "error": "bounds must be two 3D points"}
+    dims = tuple(high[i] - low[i] for i in range(3))
+    if chosen == "longest":
+        axis_index = max(range(3), key=lambda i: abs(dims[i]))
+        axis_name = "xyz"[axis_index]
+    else:
+        axis_index = _AXIS_INDEX[chosen]
+        axis_name = chosen
+    if scale_factor is not None:
+        if not _is_number(scale_factor) or float(scale_factor) <= 0:
+            return {"ok": False, "error": "scale_factor must be a positive number"}
+        factor = float(scale_factor)
+    else:
+        if not _is_number(target_length_m) or float(target_length_m) <= 0:
+            return {"ok": False, "error": "target_length_m must be a positive number of metres"}
+        length_m = abs(dims[axis_index]) * unit
+        if length_m <= 1e-12:
+            return {
+                "ok": False,
+                "error": "length along %s is zero, so the assembly cannot be scaled to a target length" % axis_name,
+            }
+        factor = float(target_length_m) / length_m
+    if not math.isfinite(factor) or factor <= 0:
+        return {"ok": False, "error": "scale factor must be a positive finite number"}
+    if factor > 1e6 or factor < 1e-6:
+        return {
+            "ok": False,
+            "error": "scale factor %s is outside 1e-6..1e6; check the target length and the current bounds" % factor,
+        }
+    offset = [0.0, 0.0, 0.0]
+    if center_xy:
+        for index in (0, 1):
+            center = 0.5 * (low[index] + high[index])
+            offset[index] = -factor * center
+    if ground:
+        offset[2] = -factor * low[2]
+    offset_t = (offset[0], offset[1], offset[2])
+    new_min = tuple(offset_t[i] + factor * low[i] for i in range(3))
+    new_max = tuple(offset_t[i] + factor * high[i] for i in range(3))
+    return {
+        "ok": True,
+        "factor": factor,
+        "axis": axis_name,
+        "axis_index": axis_index,
+        "requested_axis": chosen,
+        "offset": [offset_t[0], offset_t[1], offset_t[2]],
+        "before": bounds_report(low, high, unit),
+        "after": bounds_report(new_min, new_max, unit),
+    }
+
+
+def body_falloff_weight(distance, radius, mode):
+    """1 at the selection, 0 at and beyond radius. mode is a Blender falloff name."""
+    if not _is_number(distance):
+        raise ValueError("distance must be a number")
+    dist = float(distance)
+    kind = (mode or "SMOOTH").strip().upper()
+    if kind not in FALLOFFS:
+        raise ValueError("falloff must be one of: %s" % ", ".join(FALLOFFS))
+    if radius is None or float(radius) <= 0:
+        return 1.0 if dist <= 1e-12 else 0.0
+    radius = float(radius)
+    if dist <= 0:
+        return 1.0
+    if dist >= radius:
+        return 0.0
+    t = 1.0 - (dist / radius)
+    if kind == "CONSTANT":
+        return 1.0
+    if kind == "LINEAR":
+        return t
+    if kind == "SMOOTH":
+        return t * t * (3.0 - 2.0 * t)
+    if kind == "SPHERE":
+        return math.sqrt(max(0.0, 2.0 * t - t * t))
+    if kind == "ROOT":
+        return math.sqrt(t)
+    if kind == "SHARP":
+        return t * t
+    edge = 1.0 / 1.25
+    center = 4.0
+    raw = 1.0 / ((1.0 - t) * (1.0 - t) + 0.25)
+    return max(0.0, (raw - edge) / (center - edge))
+
+
+def parse_forward(axis):
+    text = (axis or "-Y").strip().upper().replace(" ", "")
+    aliases = {"X": "+X", "Y": "+Y", "Z": "+Z", "FRONT": "-Y", "-FRONT": "+Y"}
+    text = aliases.get(text, text)
+    if text not in FORWARD_AXES:
+        return None
+    sign = -1 if text[0] == "-" else 1
+    index = "XYZ".index(text[-1])
+    return text, index, sign
+
+
+def body_right_axis(forward_index, forward_sign):
+    """World axis that points to the vehicle's right for this forward axis.
+
+    Blender's forward is -Y and its right is +X (up is +Z): right = up × forward.
+    """
+    forward = [0.0, 0.0, 0.0]
+    forward[forward_index] = float(forward_sign)
+    right = (-forward[1], forward[0], 0.0)
+    if abs(right[0]) + abs(right[1]) < 1e-8:
+        return 0, 1
+    if abs(right[0]) >= abs(right[1]):
+        return 0, (1 if right[0] >= 0 else -1)
+    return 1, (1 if right[1] >= 0 else -1)
+
+
+def body_zone_flags(centroid, center, forward_axis):
+    parsed = parse_forward(forward_axis)
+    if parsed is None:
+        raise ValueError("forward_axis must be one of: %s" % ", ".join(FORWARD_AXES))
+    _label, f_index, f_sign = parsed
+    r_index, r_sign = body_right_axis(f_index, f_sign)
+    flags = []
+    if (centroid[f_index] - center[f_index]) * f_sign >= 0:
+        flags.append("front")
+    else:
+        flags.append("rear")
+    if (centroid[r_index] - center[r_index]) * r_sign >= 0:
+        flags.append("right")
+    else:
+        flags.append("left")
+    if centroid[2] >= center[2]:
+        flags.append("top")
+    else:
+        flags.append("bottom")
+    return {
+        "flags": flags,
+        "forward_axis": parsed[0],
+        "forward_index": f_index,
+        "right_index": r_index,
+    }
+
+
+def body_spans(bounds_min, bounds_max, center, axis_index, tol):
+    return bounds_min[axis_index] < center[axis_index] - tol and bounds_max[axis_index] > center[axis_index] + tol
+
+
+def body_expand_mirror_x(bounds_min, bounds_max, plane):
+    mirrored = (
+        min(bounds_min[0], bounds_max[0], 2.0 * plane - bounds_min[0], 2.0 * plane - bounds_max[0]),
+        bounds_min[1],
+        bounds_min[2],
+    )
+    high = (
+        max(bounds_min[0], bounds_max[0], 2.0 * plane - bounds_min[0], 2.0 * plane - bounds_max[0]),
+        bounds_max[1],
+        bounds_max[2],
+    )
+    return mirrored, high
+
+
+def body_scale_displacement(point, center, factor, weight):
+    """World displacement that scales point toward center by factor, blended by weight."""
+    if isinstance(factor, (int, float)) and not isinstance(factor, bool):
+        factors = (float(factor), float(factor), float(factor))
+    else:
+        factors = (float(factor[0]), float(factor[1]), float(factor[2]))
+    blend = float(weight)
+    out = []
+    for i in range(3):
+        scaled = center[i] + (point[i] - center[i]) * factors[i]
+        out.append((scaled - point[i]) * blend)
+    return (out[0], out[1], out[2])
+
+
+def body_symmetrize_displacements(points, displacements, plane, tol):
+    """Mirror displacements across world X = plane. None means no displacement."""
+    tol = max(float(tol), 1e-8)
+    buckets = {}
+    for i, point in enumerate(points):
+        key = (int(round(point[0] / tol)), int(round(point[1] / tol)), int(round(point[2] / tol)))
+        buckets.setdefault(key, []).append(i)
+    partners = {}
+    for i, point in enumerate(points):
+        mirror = (2.0 * plane - point[0], point[1], point[2])
+        base = (int(round(mirror[0] / tol)), int(round(mirror[1] / tol)), int(round(mirror[2] / tol)))
+        best = None
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for j in buckets.get((base[0] + dx, base[1] + dy, base[2] + dz), ()):
+                        if j == i:
+                            continue
+                        other = points[j]
+                        dist = math.sqrt(
+                            (other[0] - mirror[0]) ** 2
+                            + (other[1] - mirror[1]) ** 2
+                            + (other[2] - mirror[2]) ** 2
+                        )
+                        if dist <= tol and (best is None or dist < best[0]):
+                            best = (dist, j)
+        if best:
+            partners[i] = best[1]
+    out = list(displacements)
+    seen = set()
+    for i, disp in enumerate(displacements):
+        if i in seen:
+            continue
+        j = partners.get(i)
+        on_plane = abs(points[i][0] - plane) <= tol
+        if j is None or j == i or on_plane:
+            if on_plane and disp is not None:
+                out[i] = (0.0, disp[1], disp[2])
+            seen.add(i)
+            continue
+        other = displacements[j]
+        mag_i = 0.0 if disp is None else abs(disp[0]) + abs(disp[1]) + abs(disp[2])
+        mag_j = 0.0 if other is None else abs(other[0]) + abs(other[1]) + abs(other[2])
+        source_i = i
+        source_d = disp
+        target = j
+        if mag_j > mag_i:
+            source_i = j
+            source_d = other
+            target = i
+        if source_d is None:
+            seen.add(i)
+            seen.add(j)
+            continue
+        out[source_i] = source_d
+        out[target] = (-source_d[0], source_d[1], source_d[2])
+        seen.add(i)
+        seen.add(j)
+    return out
+
+
+def body_symmetry_pairs(records, axis, origin, tol):
+    """Pair parts whose centroids mirror across one axis. records need name, centroid, dimensions."""
+    index = _AXIS_INDEX[(axis or "x").lower()]
+    tol = float(tol)
+    unused = set(range(len(records)))
+    pairs = []
+    center_parts = []
+    for i in list(unused):
+        centroid = records[i]["centroid"]
+        if abs(centroid[index] - origin) <= tol:
+            center_parts.append(records[i]["name"])
+            unused.remove(i)
+    for i in sorted(unused):
+        if i not in unused:
+            continue
+        centroid = records[i]["centroid"]
+        mirror = [centroid[0], centroid[1], centroid[2]]
+        mirror[index] = 2.0 * origin - centroid[index]
+        best = None
+        dims_i = records[i]["dimensions"]
+        for j in unused:
+            if j == i:
+                continue
+            other = records[j]["centroid"]
+            dist = math.sqrt(sum((mirror[k] - other[k]) ** 2 for k in range(3)))
+            if dist > tol:
+                continue
+            dim_err = sum(abs(dims_i[k] - records[j]["dimensions"][k]) for k in range(3))
+            if best is None or dist < best[0] or (dist == best[0] and dim_err < best[1]):
+                best = (dist, dim_err, j)
+        if best is None:
+            continue
+        j = best[2]
+        unused.remove(i)
+        unused.remove(j)
+        if centroid[index] >= records[j]["centroid"][index]:
+            positive, negative = records[i], records[j]
+        else:
+            positive, negative = records[j], records[i]
+        pairs.append({
+            "positive": positive["name"],
+            "negative": negative["name"],
+            "distance": best[0],
+        })
+    unpaired = [records[i]["name"] for i in sorted(unused)]
+    pairs.sort(key=lambda row: (row["positive"], row["negative"]))
+    center_parts.sort()
+    return {"pairs": pairs, "on_plane": center_parts, "unpaired": unpaired}
+
+
+def _dist(a, b):
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+def _lerp(a, b, t):
+    return (a[0] * (1.0 - t) + b[0] * t, a[1] * (1.0 - t) + b[1] * t, a[2] * (1.0 - t) + b[2] * t)
+
+
+def _add(a, b):
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def _sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _scale(a, s):
+    return (a[0] * s, a[1] * s, a[2] * s)
+
+
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross(a, b):
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _normalize(vector):
+    length = math.sqrt(_dot(vector, vector))
+    if length < 1e-12:
+        return None
+    return (vector[0] / length, vector[1] / length, vector[2] / length)
+
+
+def body_resample_open(points, count):
+    if count < 2:
+        raise ValueError("resample count must be at least 2")
+    pts = [tuple(p) for p in points]
+    if len(pts) < 2:
+        raise ValueError("a polyline needs at least two points")
+    if len(pts) == count:
+        return pts
+    lengths = [0.0]
+    for start, end in zip(pts, pts[1:]):
+        lengths.append(lengths[-1] + _dist(start, end))
+    total = lengths[-1]
+    if total < 1e-12:
+        return [pts[0] for _ in range(count)]
+    out = []
+    seg = 0
+    for i in range(count):
+        distance = total * (float(i) / float(count - 1))
+        while seg < len(lengths) - 2 and lengths[seg + 1] < distance:
+            seg += 1
+        span = lengths[seg + 1] - lengths[seg]
+        t = 0.0 if span < 1e-12 else (distance - lengths[seg]) / span
+        t = max(0.0, min(1.0, t))
+        out.append(_lerp(pts[seg], pts[seg + 1], t))
+    return out
+
+
+def body_resample_closed(points, count):
+    if count < 3:
+        raise ValueError("a closed profile needs at least 3 samples")
+    pts = [tuple(p) for p in points]
+    if len(pts) < 3:
+        raise ValueError("a closed profile needs at least 3 points")
+    loop = pts + [pts[0]]
+    return body_resample_open(loop, count + 1)[:-1]
+
+
+def body_align_loop(prev, curr):
+    """Roll and maybe reverse curr so its vertices sit near prev. Same length required."""
+    count = len(curr)
+    if count != len(prev) or count == 0:
+        raise ValueError("profiles must share a vertex count before they are aligned")
+    best = None
+    for reverse in (False, True):
+        seq = list(reversed(curr)) if reverse else list(curr)
+        for shift in range(count):
+            rolled = seq[shift:] + seq[:shift]
+            cost = 0.0
+            for i in range(count):
+                cost += _dist(rolled[i], prev[i])
+            if best is None or cost < best[0]:
+                best = (cost, rolled)
+    return best[1]
+
+
+def _catmull(p0, p1, p2, p3, t):
+    t2 = t * t
+    t3 = t2 * t
+    out = []
+    for i in range(3):
+        out.append(0.5 * (
+            2.0 * p1[i]
+            + (-p0[i] + p2[i]) * t
+            + (2.0 * p0[i] - 5.0 * p1[i] + 4.0 * p2[i] - p3[i]) * t2
+            + (-p0[i] + 3.0 * p1[i] - 3.0 * p2[i] + p3[i]) * t3
+        ))
+    return (out[0], out[1], out[2])
+
+
+def body_sample_stations(stations, samples):
+    """Catmull-Rom through equal-length station polylines. samples includes the ends."""
+    count = len(stations)
+    if count == 0:
+        return []
+    if samples <= count:
+        return [list(row) for row in stations]
+    width = len(stations[0])
+    rows = []
+    for step in range(samples):
+        u = (float(step) / float(samples - 1)) * float(count - 1) if samples > 1 else 0.0
+        i1 = int(math.floor(u))
+        if i1 >= count - 1:
+            i1 = count - 2
+            local = 1.0
+        else:
+            local = u - float(i1)
+        i0 = i1 - 1 if i1 - 1 >= 0 else i1
+        i2 = i1 + 1
+        i3 = i2 + 1 if i2 + 1 < count else i2
+        row = []
+        for j in range(width):
+            row.append(_catmull(stations[i0][j], stations[i1][j], stations[i2][j], stations[i3][j], local))
+        rows.append(row)
+    return rows
+
+
+def body_guide_frames(points):
+    pts = [tuple(p) for p in points]
+    if len(pts) < 2:
+        return None, "guide needs at least two points"
+    tangents = []
+    for i in range(len(pts)):
+        if i == 0:
+            tangent = _sub(pts[1], pts[0])
+        elif i == len(pts) - 1:
+            tangent = _sub(pts[-1], pts[-2])
+        else:
+            tangent = _sub(pts[i + 1], pts[i - 1])
+        normal = _normalize(tangent)
+        if normal is None:
+            return None, "guide has a zero-length span"
+        tangents.append(normal)
+    frames = []
+    up = (0.0, 0.0, 1.0)
+    if abs(_dot(tangents[0], up)) > 0.95:
+        up = (0.0, 1.0, 0.0)
+    right = _normalize(_cross(tangents[0], up))
+    if right is None:
+        return None, "could not build a guide frame"
+    up = _normalize(_cross(right, tangents[0]))
+    frames.append({"origin": pts[0], "right": right, "up": up, "tangent": tangents[0]})
+    for i in range(1, len(pts)):
+        prev_t = tangents[i - 1]
+        tangent = tangents[i]
+        axis = _normalize(_cross(prev_t, tangent))
+        prev_up = frames[-1]["up"]
+        if axis is None:
+            new_up = prev_up
+        else:
+            cos_a = max(-1.0, min(1.0, _dot(prev_t, tangent)))
+            sin_a = math.sqrt(max(0.0, 1.0 - cos_a * cos_a))
+            crossed = _cross(axis, prev_up)
+            new_up = _add(
+                _add(_scale(prev_up, cos_a), _scale(crossed, sin_a)),
+                _scale(axis, _dot(axis, prev_up) * (1.0 - cos_a)),
+            )
+        new_up = _sub(new_up, _scale(tangent, _dot(new_up, tangent)))
+        new_up = _normalize(new_up) or (0.0, 0.0, 1.0)
+        right = _normalize(_cross(tangent, new_up))
+        if right is None:
+            return None, "could not build a guide frame"
+        new_up = _normalize(_cross(right, tangent))
+        frames.append({"origin": pts[i], "right": right, "up": new_up, "tangent": tangent})
+    return frames, None
+
+
+def _place_section(frame, points):
+    origin = frame["origin"]
+    right = frame["right"]
+    up = frame["up"]
+    tangent = frame["tangent"]
+    placed = []
+    for point in points:
+        along = point[2]
+        placed.append((
+            origin[0] + right[0] * point[0] + up[0] * point[1] + tangent[0] * along,
+            origin[1] + right[1] * point[0] + up[1] * point[1] + tangent[1] * along,
+            origin[2] + right[2] * point[0] + up[2] * point[1] + tangent[2] * along,
+        ))
+    return placed
+
+
+def _as_point(raw):
+    if not isinstance(raw, (list, tuple)) or len(raw) not in (2, 3):
+        return None
+    nums = []
+    for item in raw:
+        if not _is_number(item):
+            return None
+        nums.append(float(item))
+    if len(nums) == 2:
+        nums.append(0.0)
+    return (nums[0], nums[1], nums[2])
+
+
+def body_parse_profiles(profiles):
+    if not isinstance(profiles, list) or not profiles:
+        return None, "profiles must be a non-empty list of cross-sections"
+    if len(profiles) > 64:
+        return None, "at most 64 profiles"
+    parsed = []
+    for index, item in enumerate(profiles):
+        closed = None
+        station = None
+        points_raw = item
+        if isinstance(item, dict):
+            points_raw = item.get("points")
+            closed = item.get("closed")
+            station = item.get("t")
+            unknown = set(item.keys()) - {"points", "closed", "t"}
+            if unknown:
+                return None, "profile %s has unknown fields: %s" % (index, ", ".join(sorted(unknown)))
+        if not isinstance(points_raw, list) or len(points_raw) < 2:
+            return None, "profile %s needs at least two points" % index
+        if len(points_raw) > 256:
+            return None, "profile %s has more than 256 points" % index
+        points = []
+        for raw in points_raw:
+            point = _as_point(raw)
+            if point is None:
+                return None, "profile %s has a point that is not 2 or 3 finite numbers" % index
+            points.append(point)
+        if closed is not None and not isinstance(closed, bool):
+            return None, "profile %s closed must be a boolean" % index
+        if station is not None:
+            if not _is_number(station):
+                return None, "profile %s t must be a finite number from 0 to 1" % index
+            station = float(station)
+            if station < 0.0 or station > 1.0:
+                return None, "profile %s t must be from 0 to 1" % index
+        if _dist(points[0], points[-1]) <= 1e-6 and len(points) >= 4:
+            points = points[:-1]
+            if closed is None:
+                closed = True
+        if closed is None:
+            closed = False
+        if closed and len(points) < 3:
+            return None, "profile %s is closed and needs at least 3 distinct points" % index
+        parsed.append({"points": points, "closed": bool(closed), "t": station})
+    if len({item["closed"] for item in parsed}) > 1:
+        return None, "all profiles must be closed or all open"
+    stations = [item["t"] for item in parsed]
+    if any(item is not None for item in stations):
+        if any(item is None for item in stations):
+            return None, "set t on every profile, or on none of them"
+        for earlier, later in zip(stations, stations[1:]):
+            if later <= earlier:
+                return None, "profile t values must increase along the loft"
+    return parsed, None
+
+
+def _resample_profile(points, closed, count):
+    if closed:
+        return body_resample_closed(points, count)
+    return body_resample_open(points, count)
+
+
+def body_loft_rows(profiles, guide, resolution, profile_resolution, profile_space):
+    """Return world-space station rows for a loft, or an error string.
+
+    profile_space "world": each profile is already placed in world space.
+    profile_space "section": profile X is guide-right and Y is guide-up.
+    resolution 0 uses the profiles themselves (world) or 32 guide samples.
+    """
+    parsed, error = body_parse_profiles(profiles)
+    if error:
+        return None, error
+    closed = parsed[0]["closed"]
+    space = (profile_space or "").strip().lower()
+    if space not in ("world", "section"):
+        return None, "profile_space must be world or section"
+    if resolution is None:
+        resolution = 0
+    if not isinstance(resolution, int) or isinstance(resolution, bool) or resolution < 0 or resolution > 256:
+        return None, "resolution must be an integer from 0 to 256"
+    widths = [len(item["points"]) for item in parsed]
+    if profile_resolution is None:
+        count = max(widths) if space == "world" else max(8, max(widths))
+        count = max(count, 3 if closed else 2)
+        count = min(count, 64)
+    else:
+        if not isinstance(profile_resolution, int) or isinstance(profile_resolution, bool):
+            return None, "profile_resolution must be an integer"
+        count = profile_resolution
+    minimum = 3 if closed else 2
+    if count < minimum or count > 128:
+        return None, "profile_resolution must be from %s to 128" % minimum
+    resampled = []
+    for item in parsed:
+        try:
+            resampled.append(_resample_profile(item["points"], closed, count))
+        except ValueError as exc:
+            return None, str(exc)
+    aligned = [resampled[0]]
+    for row in resampled[1:]:
+        aligned.append(body_align_loop(aligned[-1], row))
+    if space == "world":
+        if guide:
+            return None, "a world-space loft uses the profile positions; omit guide or set profile_space to section"
+        if len(aligned) < 2:
+            return None, "a world-space loft needs at least two profiles"
+        samples = len(aligned) if resolution == 0 else max(resolution, 2)
+        rows = body_sample_stations(aligned, samples) if samples > len(aligned) else aligned
+        return {"rows": rows, "closed": closed, "profile_space": "world"}, None
+    if not guide:
+        return None, "a section-space loft needs a guide curve"
+    if not isinstance(guide, list) or len(guide) < 2:
+        return None, "guide must be a list of at least two 3D points"
+    if len(guide) > 512:
+        return None, "guide has more than 512 points"
+    guide_points = []
+    for raw in guide:
+        point = _as_point(raw)
+        if point is None:
+            return None, "guide points must be 2 or 3 finite numbers"
+        guide_points.append(point)
+    samples = 32 if resolution == 0 else max(resolution, 2)
+    try:
+        guide_points = body_resample_open(guide_points, samples)
+    except ValueError as exc:
+        return None, str(exc)
+    frames, frame_error = body_guide_frames(guide_points)
+    if frame_error:
+        return None, frame_error
+    if len(aligned) == 1:
+        placed = [_place_section(frame, aligned[0]) for frame in frames]
+        return {"rows": placed, "closed": closed, "profile_space": "section"}, None
+    times = []
+    if parsed[0]["t"] is None:
+        for i in range(len(aligned)):
+            times.append(float(i) / float(len(aligned) - 1))
+    else:
+        times = [item["t"] for item in parsed]
+    rows = []
+    for frame_index, frame in enumerate(frames):
+        u = 0.0 if len(frames) == 1 else float(frame_index) / float(len(frames) - 1)
+        if u <= times[0]:
+            section = aligned[0]
+        elif u >= times[-1]:
+            section = aligned[-1]
+        else:
+            hi = 1
+            while hi < len(times) - 1 and times[hi] < u:
+                hi += 1
+            lo = hi - 1
+            span = times[hi] - times[lo]
+            local = 0.0 if span <= 1e-12 else (u - times[lo]) / span
+            section = [_lerp(aligned[lo][j], aligned[hi][j], local) for j in range(count)]
+        rows.append(_place_section(frame, section))
+    return {"rows": rows, "closed": closed, "profile_space": "section"}, None
+
+
+def prepare_normalize(root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy):
+    root_name, error = _name(root, "root")
+    if error:
+        return None, error
+    chosen = axis if axis is not None else "x"
+    if not isinstance(chosen, str):
+        return None, "axis must be a string"
+    key = chosen.strip().lower()
+    if key == "max":
+        key = "longest"
+    if key not in AXES:
+        return None, "axis must be one of: %s" % ", ".join(AXES)
+    if target_length_m is not None and scale_factor is not None:
+        return None, "pass target_length_m or scale_factor, not both"
+    if target_length_m is None and scale_factor is None:
+        return None, "pass target_length_m or scale_factor"
+    if target_length_m is not None:
+        target_length_m, error = _positive(target_length_m, "target_length_m")
+        if error:
+            return None, error + " of metres"
+    if scale_factor is not None:
+        scale_factor, error = _positive(scale_factor, "scale_factor")
+        if error:
+            return None, error
+        if scale_factor > 1e6 or scale_factor < 1e-6:
+            return None, "scale_factor must be from 1e-6 to 1e6"
+    apply_scale, error = _bool(apply_scale, "apply_scale")
+    if error:
+        return None, error
+    ground, error = _bool(ground, "ground")
+    if error:
+        return None, error
+    center_xy, error = _bool(center_xy, "center_xy")
+    if error:
+        return None, error
+    return {
+        "root": root_name,
+        "target_length_m": target_length_m,
+        "axis": key,
+        "scale_factor": scale_factor,
+        "apply_scale": apply_scale,
+        "ground": ground,
+        "center_xy": center_xy,
+    }, None
+
+
+def prepare_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit):
+    root_name, error = _name(root, "root")
+    if error:
+        return None, error
+    zone_name = (zone or "all").strip().lower()
+    if zone_name not in ZONES:
+        return None, "zone must be one of: %s" % ", ".join(ZONES)
+    parsed = parse_forward(forward_axis or "-Y")
+    if parsed is None:
+        return None, "forward_axis must be one of: %s" % ", ".join(FORWARD_AXES)
+    low, error = _optional_finite3(bbox_min, "bbox_min")
+    if error:
+        return None, error
+    high, error = _optional_finite3(bbox_max, "bbox_max")
+    if error:
+        return None, error
+    if zone_name == "custom" and (low is None or high is None):
+        return None, "custom zone needs bbox_min and bbox_max"
+    if (low is None) != (high is None):
+        return None, "bbox_min and bbox_max must be passed together"
+    if low is not None and any(high[i] < low[i] for i in range(3)):
+        return None, "bbox_max must be greater than or equal to bbox_min on each axis"
+    sym = (symmetry_axis or "x").strip().lower()
+    if sym not in ("x", "y", "z"):
+        return None, "symmetry_axis must be x, y, or z"
+    if symmetry_tol is not None:
+        symmetry_tol, error = _non_negative(symmetry_tol, "symmetry_tol")
+        if error:
+            return None, error
+    origin = (symmetry_origin or "center").strip().lower()
+    if origin not in ("center", "world"):
+        return None, "symmetry_origin must be center or world"
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 2000:
+        return None, "limit must be an integer from 1 to 2000"
+    return {
+        "root": root_name,
+        "zone": zone_name,
+        "forward_axis": parsed[0],
+        "bbox_min": None if low is None else [low[0], low[1], low[2]],
+        "bbox_max": None if high is None else [high[0], high[1], high[2]],
+        "symmetry_axis": sym,
+        "symmetry_tol": symmetry_tol,
+        "symmetry_origin": origin,
+        "limit": limit,
+    }, None
+
+
+def _prepare_points(points):
+    if points is None:
+        return [], None
+    if not isinstance(points, list):
+        return None, "points must be a list"
+    if len(points) > 2000:
+        return None, "at most 2000 lattice points"
+    cleaned = []
+    for index, item in enumerate(points):
+        if not isinstance(item, dict):
+            return None, "lattice point %s must be an object" % index
+        unknown = set(item.keys()) - {"uvw", "index", "offset", "co", "space"}
+        if unknown:
+            return None, "lattice point %s has unknown fields: %s" % (index, ", ".join(sorted(unknown)))
+        if ("uvw" in item) == ("index" in item):
+            return None, "lattice point %s needs exactly one of uvw or index" % index
+        if ("offset" in item) == ("co" in item):
+            return None, "lattice point %s needs exactly one of offset or co" % index
+        entry = {}
+        if "uvw" in item:
+            uvw, error = _finite3(item["uvw"], "lattice point %s uvw" % index)
+            if error:
+                return None, error
+            if any(int(round(component)) != component or component < 0 for component in uvw):
+                return None, "lattice point %s uvw must be non-negative integers" % index
+            entry["uvw"] = [int(component) for component in uvw]
+        else:
+            if not isinstance(item["index"], int) or isinstance(item["index"], bool) or item["index"] < 0:
+                return None, "lattice point %s index must be a non-negative integer" % index
+            entry["index"] = item["index"]
+        space = item.get("space", "world")
+        if not isinstance(space, str) or space.strip().lower() not in ("world", "local"):
+            return None, "lattice point %s space must be world or local" % index
+        entry["space"] = space.strip().lower()
+        if "offset" in item:
+            offset, error = _finite3(item["offset"], "lattice point %s offset" % index)
+            if error:
+                return None, error
+            if any(abs(component) > 100.0 for component in offset):
+                return None, "lattice point %s offset is larger than 100 metres; normalize the scene first" % index
+            entry["offset"] = [offset[0], offset[1], offset[2]]
+        else:
+            co, error = _finite3(item["co"], "lattice point %s co" % index)
+            if error:
+                return None, error
+            entry["co"] = [co[0], co[1], co[2]]
+        cleaned.append(entry)
+    return cleaned, None
+
+
+def prepare_deform_lattice(objects, resolution, points, interpolation, symmetry, symmetry_plane, apply, bbox_min, bbox_max, name, use_outside, strength, vertex_group):
+    if isinstance(objects, str):
+        objects = [objects]
+    if not isinstance(objects, list) or not objects:
+        return None, "objects must be a non-empty list of mesh names"
+    if len(objects) > 500:
+        return None, "deform_lattice accepts at most 500 objects"
+    names = []
+    for item in objects:
+        cleaned, error = _name(item, "object", required=True)
+        if error:
+            return None, error
+        if cleaned not in names:
+            names.append(cleaned)
+    if resolution is None:
+        res = [4, 4, 4]
+    else:
+        coords, error = _finite3(resolution, "resolution")
+        if error:
+            return None, error
+        res = []
+        for component in coords:
+            if int(round(component)) != component:
+                return None, "resolution must be three integers"
+            count = int(component)
+            if count < 2 or count > 12:
+                return None, "lattice resolution on each axis must be from 2 to 12"
+            res.append(count)
+    cleaned_points, error = _prepare_points(points)
+    if error:
+        return None, error
+    kind = (interpolation or "KEY_BSPLINE").strip().upper()
+    if kind not in INTERPOLATIONS:
+        return None, "interpolation must be one of: %s" % ", ".join(INTERPOLATIONS)
+    symmetry, error = _bool(symmetry, "symmetry")
+    if error:
+        return None, error
+    if symmetry_plane is None:
+        plane = 0.0
+    else:
+        if not _is_number(symmetry_plane):
+            return None, "symmetry_plane must be a finite world-X value"
+        plane = float(symmetry_plane)
+    apply, error = _bool(apply, "apply")
+    if error:
+        return None, error
+    low, error = _optional_finite3(bbox_min, "bbox_min")
+    if error:
+        return None, error
+    high, error = _optional_finite3(bbox_max, "bbox_max")
+    if error:
+        return None, error
+    if (low is None) != (high is None):
+        return None, "bbox_min and bbox_max must be passed together"
+    if low is not None and any(high[i] <= low[i] for i in range(3)):
+        return None, "lattice bbox_max must be greater than bbox_min on each axis"
+    lattice_name, error = _name(name, "name")
+    if error:
+        return None, error
+    use_outside, error = _bool(use_outside, "use_outside")
+    if error:
+        return None, error
+    if not _is_number(strength) or float(strength) < 0 or float(strength) > 1:
+        return None, "strength must be from 0 to 1"
+    group, error = _name(vertex_group, "vertex_group")
+    if error:
+        return None, error
+    return {
+        "objects": names,
+        "resolution": res,
+        "points": cleaned_points,
+        "interpolation": kind,
+        "symmetry": symmetry,
+        "symmetry_plane": plane,
+        "apply": apply,
+        "bbox_min": None if low is None else [low[0], low[1], low[2]],
+        "bbox_max": None if high is None else [high[0], high[1], high[2]],
+        "name": lattice_name,
+        "use_outside": use_outside,
+        "strength": float(strength),
+        "vertex_group": group,
+    }, None
+
+
+def prepare_edit_panel(obj, select, transform, value, falloff, radius, center, symmetry, symmetry_plane, shrinkwrap_target, shrinkwrap_offset, shrinkwrap_method, smooth, subsurf_levels, weighted_normal, shade_smooth, apply, bevel_segments, extrude_faces):
+    obj_name, error = _name(obj, "obj", required=True)
+    if error:
+        return None, error
+    if not isinstance(select, dict) or not select:
+        return None, "select must describe a box, sphere, normal, material, or a combination"
+    unknown = set(select.keys()) - {"box", "sphere", "normal", "material"}
+    if unknown:
+        return None, "select has unknown fields: %s" % ", ".join(sorted(unknown))
+    cleaned_select = {}
+    if "box" in select:
+        box = select["box"]
+        if not isinstance(box, dict):
+            return None, "select.box must be an object with min and max"
+        low, error = _finite3(box.get("min"), "select.box.min")
+        if error:
+            return None, error
+        high, error = _finite3(box.get("max"), "select.box.max")
+        if error:
+            return None, error
+        if any(high[i] < low[i] for i in range(3)):
+            return None, "select.box max must be greater than or equal to min"
+        cleaned_select["box"] = {"min": [low[0], low[1], low[2]], "max": [high[0], high[1], high[2]]}
+    if "sphere" in select:
+        sphere = select["sphere"]
+        if not isinstance(sphere, dict):
+            return None, "select.sphere must be an object with center and radius"
+        origin, error = _finite3(sphere.get("center"), "select.sphere.center")
+        if error:
+            return None, error
+        radius_s, error = _positive(sphere.get("radius"), "select.sphere.radius")
+        if error:
+            return None, error
+        cleaned_select["sphere"] = {"center": [origin[0], origin[1], origin[2]], "radius": radius_s}
+    if "normal" in select:
+        normal = select["normal"]
+        if not isinstance(normal, dict):
+            return None, "select.normal must be an object with direction and optional min_dot"
+        direction, error = _finite3(normal.get("direction"), "select.normal.direction")
+        if error:
+            return None, error
+        if _dot(direction, direction) < 1e-12:
+            return None, "select.normal.direction must be non-zero"
+        min_dot = normal.get("min_dot", 0.5)
+        if not _is_number(min_dot) or float(min_dot) < -1 or float(min_dot) > 1:
+            return None, "select.normal.min_dot must be from -1 to 1"
+        cleaned_select["normal"] = {
+            "direction": [direction[0], direction[1], direction[2]],
+            "min_dot": float(min_dot),
+        }
+    if "material" in select:
+        material = select["material"]
+        if isinstance(material, bool) or not isinstance(material, (str, int)):
+            return None, "select.material must be a material name or a slot index"
+        if isinstance(material, int) and material < 0:
+            return None, "select.material slot index must be >= 0"
+        if isinstance(material, str) and not material.strip():
+            return None, "select.material name is empty"
+        cleaned_select["material"] = material.strip() if isinstance(material, str) else material
+    if not cleaned_select:
+        return None, "select must include a box, sphere, normal, or material"
+    kind = (transform or "").strip().lower()
+    if kind not in TRANSFORMS:
+        return None, "transform must be one of: %s" % ", ".join(TRANSFORMS)
+    cleaned_value = None
+    if kind == "translate":
+        cleaned_value_t, error = _finite3(value, "value")
+        if error:
+            return None, "translate value must be a world-space [dx, dy, dz]"
+        if any(abs(component) > 100.0 for component in cleaned_value_t):
+            return None, "translate value is larger than 100 metres; normalize the scene first"
+        cleaned_value = [cleaned_value_t[0], cleaned_value_t[1], cleaned_value_t[2]]
+    elif kind == "scale":
+        if _is_number(value):
+            cleaned_value = float(value)
+        else:
+            vector, error = _finite3(value, "value")
+            if error:
+                return None, "scale value must be a number or [sx, sy, sz]"
+            cleaned_value = [vector[0], vector[1], vector[2]]
+    elif kind in ("inset", "bevel", "extrude"):
+        cleaned_value, error = _non_negative(value, "value")
+        if error:
+            return None, error + " in metres"
+        if cleaned_value > 2.0:
+            return None, "%s distance is larger than 2 metres; normalize the scene and use a body-scale distance" % kind
+    elif kind == "none":
+        if value is not None:
+            return None, "transform none does not take a value"
+    falloff_name = (falloff or "SMOOTH").strip().upper()
+    if falloff_name not in FALLOFFS:
+        return None, "falloff must be one of: %s" % ", ".join(FALLOFFS)
+    if radius is not None:
+        radius, error = _non_negative(radius, "radius")
+        if error:
+            return None, error
+    center_v, error = _optional_finite3(center, "center")
+    if error:
+        return None, error
+    symmetry, error = _bool(symmetry, "symmetry")
+    if error:
+        return None, error
+    if symmetry_plane is None:
+        plane = 0.0
+    elif not _is_number(symmetry_plane):
+        return None, "symmetry_plane must be a finite world-X value"
+    else:
+        plane = float(symmetry_plane)
+    target, error = _name(shrinkwrap_target, "shrinkwrap_target")
+    if error:
+        return None, error
+    if not _is_number(shrinkwrap_offset):
+        return None, "shrinkwrap_offset must be a finite number"
+    if abs(float(shrinkwrap_offset)) > 1.0:
+        return None, "shrinkwrap_offset must be within 1 metre"
+    method = (shrinkwrap_method or "NEAREST_SURFACEPOINT").strip().upper()
+    if method not in SHRINKWRAP_METHODS:
+        return None, "shrinkwrap_method must be one of: %s" % ", ".join(SHRINKWRAP_METHODS)
+    smooth, error = _bool(smooth, "smooth")
+    if error:
+        return None, error
+    if not isinstance(subsurf_levels, int) or isinstance(subsurf_levels, bool) or subsurf_levels < 0 or subsurf_levels > 4:
+        return None, "subsurf_levels must be an integer from 0 to 4"
+    weighted_normal, error = _bool(weighted_normal, "weighted_normal")
+    if error:
+        return None, error
+    shade_smooth, error = _bool(shade_smooth, "shade_smooth")
+    if error:
+        return None, error
+    apply, error = _bool(apply, "apply")
+    if error:
+        return None, error
+    if not isinstance(bevel_segments, int) or isinstance(bevel_segments, bool) or bevel_segments < 1 or bevel_segments > 8:
+        return None, "bevel_segments must be an integer from 1 to 8"
+    extrude_faces, error = _bool(extrude_faces, "extrude_faces")
+    if error:
+        return None, error
+    levels = subsurf_levels
+    use_weighted = weighted_normal
+    use_shade = shade_smooth
+    if smooth:
+        if levels == 0:
+            levels = 2
+        use_weighted = True
+        use_shade = True
+    return {
+        "obj": obj_name,
+        "select": cleaned_select,
+        "transform": kind,
+        "value": cleaned_value,
+        "falloff": falloff_name,
+        "radius": radius,
+        "center": None if center_v is None else [center_v[0], center_v[1], center_v[2]],
+        "symmetry": symmetry,
+        "symmetry_plane": plane,
+        "shrinkwrap_target": target,
+        "shrinkwrap_offset": float(shrinkwrap_offset),
+        "shrinkwrap_method": method,
+        "subsurf_levels": levels,
+        "weighted_normal": use_weighted,
+        "shade_smooth": use_shade,
+        "apply": apply,
+        "bevel_segments": bevel_segments,
+        "extrude_faces": extrude_faces,
+    }, None
+
+
+def prepare_loft(name, profiles, guide, resolution, profile_resolution, profile_space, mirror_x, subsurf, solidify, bevel, bevel_segments, shade_smooth, weighted_normal, cap):
+    object_name, error = _name(name, "name")
+    if error:
+        return None, error
+    _parsed, error = body_parse_profiles(profiles)
+    if error:
+        return None, error
+    if guide is not None:
+        if not isinstance(guide, list) or len(guide) < 2:
+            return None, "guide must be a list of at least two points"
+        if len(guide) > 512:
+            return None, "guide has more than 512 points"
+        for raw in guide:
+            if _as_point(raw) is None:
+                return None, "guide points must be 2 or 3 finite numbers"
+    if resolution is None:
+        resolution = 0
+    if not isinstance(resolution, int) or isinstance(resolution, bool) or resolution < 0 or resolution > 256:
+        return None, "resolution must be an integer from 0 to 256"
+    if profile_resolution is not None:
+        if not isinstance(profile_resolution, int) or isinstance(profile_resolution, bool) or profile_resolution < 2 or profile_resolution > 128:
+            return None, "profile_resolution must be an integer from 2 to 128"
+    space = profile_space
+    if space is None:
+        space = "section" if guide else "world"
+    if not isinstance(space, str) or space.strip().lower() not in ("world", "section"):
+        return None, "profile_space must be world or section"
+    space = space.strip().lower()
+    mirror_x, error = _bool(mirror_x, "mirror_x")
+    if error:
+        return None, error
+    if not isinstance(subsurf, int) or isinstance(subsurf, bool) or subsurf < 0 or subsurf > 4:
+        return None, "subsurf must be an integer from 0 to 4"
+    solidify, error = _non_negative(solidify, "solidify")
+    if error:
+        return None, error
+    if solidify > 2.0:
+        return None, "solidify thickness is larger than 2 metres; pass a body-scale thickness"
+    bevel, error = _non_negative(bevel, "bevel")
+    if error:
+        return None, error
+    if bevel > 1.0:
+        return None, "bevel width is larger than 1 metre; pass a body-scale width"
+    if not isinstance(bevel_segments, int) or isinstance(bevel_segments, bool) or bevel_segments < 1 or bevel_segments > 8:
+        return None, "bevel_segments must be an integer from 1 to 8"
+    shade_smooth, error = _bool(shade_smooth, "shade_smooth")
+    if error:
+        return None, error
+    weighted_normal, error = _bool(weighted_normal, "weighted_normal")
+    if error:
+        return None, error
+    cap, error = _bool(cap, "cap")
+    if error:
+        return None, error
+    # Run the loft once here so a bad combination fails before Blender is touched
+    # and so the addon repeats the same construction.
+    preview, loft_error = body_loft_rows(profiles, guide, resolution, profile_resolution, space)
+    if loft_error:
+        return None, loft_error
+    if not preview["rows"] or len(preview["rows"]) < 2:
+        return None, "the loft produced fewer than two stations"
+    return {
+        "name": object_name or "MCP_Loft",
+        "profiles": profiles,
+        "guide": guide,
+        "resolution": resolution,
+        "profile_resolution": profile_resolution,
+        "profile_space": space,
+        "mirror_x": mirror_x,
+        "subsurf": subsurf,
+        "solidify": solidify,
+        "bevel": bevel,
+        "bevel_segments": bevel_segments,
+        "shade_smooth": shade_smooth,
+        "weighted_normal": weighted_normal,
+        "cap": cap,
+    }, None
+
+
+def prepare_compare_views(preset, obj, shading, max_size, reference_image, hide_lattices):
+    name = (preset or "three_quarter").strip().lower().replace(" ", "_").replace("-", "_").replace("/", "_")
+    aliases = {"3_4": "three_quarter", "threequarter": "three_quarter", "3q": "three_quarter"}
+    name = aliases.get(name, name)
+    if name not in COMPARE_PRESETS:
+        return None, "preset must be one of: %s" % ", ".join(COMPARE_PRESETS)
+    obj_name, error = _name(obj, "obj")
+    if error:
+        return None, error
+    shade = (shading or "clay").strip().lower()
+    if shade not in COMPARE_SHADING:
+        return None, "shading must be one of: %s" % ", ".join(COMPARE_SHADING)
+    if not isinstance(max_size, int) or isinstance(max_size, bool):
+        return None, "max_size must be an integer"
+    if max_size < 200 or max_size > 1600:
+        return None, "max_size must be from 200 to 1600"
+    if reference_image is not None:
+        if not isinstance(reference_image, str) or not reference_image.strip():
+            return None, "reference_image must be a local image path"
+        path = reference_image.strip()
+        if "://" in path:
+            return None, "reference_image must be a local file path, not a URL"
+        suffix = path[path.rfind("."):].lower() if "." in path else ""
+        if suffix not in IMAGE_EXTENSIONS:
+            return None, "reference_image must be an image file (%s)" % ", ".join(IMAGE_EXTENSIONS)
+        reference_image = path
+    hide_lattices, error = _bool(hide_lattices, "hide_lattices")
+    if error:
+        return None, error
+    return {
+        "preset": name,
+        "obj": obj_name,
+        "shading": shade,
+        "max_size": max_size,
+        "reference_image": reference_image,
+        "hide_lattices": hide_lattices,
+    }, None
+# END surface_math
+
+_BODY_COMPARE_EYE = {
+    "front": ((0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
+    "rear": ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+    "side": ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    "left": ((-1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    "top": ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0)),
+    "three_quarter": ((0.85, -1.15, 0.55), (0.0, 0.0, 1.0)),
+    "hero": ((0.85, -1.15, 0.55), (0.0, 0.0, 1.0)),
+}
+_BODY_COMPARE_ALL = ("three_quarter", "side", "front", "rear", "top")
+
+
+def _body_ensure_object_mode():
+    context = bpy.context
+    if getattr(context, "mode", "OBJECT") == "OBJECT":
+        return None
+    try:
+        active = context.view_layer.objects.active
+        kwargs = {}
+        if active is not None:
+            kwargs = {"object": active, "active_object": active}
+        if hasattr(context, "temp_override") and kwargs:
+            with context.temp_override(**kwargs):
+                bpy.ops.object.mode_set(mode="OBJECT")
+        else:
+            bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception as exc:
+        return "Could not leave edit mode (%s)" % exc
+    if getattr(bpy.context, "mode", "OBJECT") != "OBJECT":
+        return "Blender is not in Object Mode"
+    return None
+
+
+def _body_single_user(obj):
+    data = getattr(obj, "data", None)
+    if data is not None and getattr(data, "users", 1) > 1:
+        obj.data = data.copy()
+
+
+def _body_link(obj, sibling=None):
+    collection = None
+    if sibling is not None:
+        users = getattr(sibling, "users_collection", None) or []
+        if users:
+            collection = users[0]
+    if collection is None:
+        collection = bpy.context.scene.collection
+    try:
+        collection.objects.link(obj)
+    except RuntimeError:
+        bpy.context.scene.collection.objects.link(obj)
+
+
+def _body_unique_name(base):
+    if bpy.data.objects.get(base) is None:
+        return base
+    index = 1
+    while bpy.data.objects.get("%s.%03d" % (base, index)) is not None:
+        index += 1
+    return "%s.%03d" % (base, index)
+
+
+def _body_enum_set(owner, attr, candidates):
+    prop = owner.bl_rna.properties.get(attr) if hasattr(owner, "bl_rna") else None
+    if prop is None or not getattr(prop, "enum_items", None):
+        return False
+    available = {item.identifier for item in prop.enum_items}
+    for name in candidates:
+        if name in available:
+            setattr(owner, attr, name)
+            return True
+    return False
+
+
+def _body_depth(obj, parents):
+    depth = 0
+    seen = set()
+    while obj is not None and obj not in seen and depth < 64:
+        seen.add(obj)
+        obj = parents.get(obj)
+        depth += 1
+    return depth
+
+
+def _body_collect(root_name):
+    if root_name:
+        root = bpy.data.objects.get(root_name)
+        if root is None:
+            return None, "Object not found: %s" % root_name
+        found = []
+
+        def walk(obj):
+            if obj in found or _geom_skip(obj.name):
+                return
+            found.append(obj)
+            for child in obj.children:
+                walk(child)
+
+        walk(root)
+        return found, None
+    found = []
+    seen = set()
+    meshes = [
+        obj for obj in bpy.context.scene.objects
+        if obj.type == "MESH" and not _geom_skip(obj.name)
+    ]
+
+    def add_chain(obj):
+        chain = []
+        guard = set()
+        while obj is not None and obj not in guard:
+            guard.add(obj)
+            chain.append(obj)
+            obj = obj.parent
+        for item in reversed(chain):
+            if item in seen or _geom_skip(item.name):
+                continue
+            seen.add(item)
+            found.append(item)
+
+    for mesh in meshes:
+        add_chain(mesh)
+    return found, None
+
+
+def _body_mesh_bounds(objects):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    lows = []
+    highs = []
+    for obj in objects:
+        if getattr(obj, "type", None) != "MESH":
+            continue
+        try:
+            evaluated = obj.evaluated_get(depsgraph)
+            corners = [evaluated.matrix_world @ mathutils.Vector(corner) for corner in evaluated.bound_box]
+        except Exception:
+            try:
+                corners = [obj.matrix_world @ mathutils.Vector(corner) for corner in obj.bound_box]
+            except Exception:
+                continue
+        if not corners:
+            continue
+        lows.append((
+            min(point.x for point in corners),
+            min(point.y for point in corners),
+            min(point.z for point in corners),
+        ))
+        highs.append((
+            max(point.x for point in corners),
+            max(point.y for point in corners),
+            max(point.z for point in corners),
+        ))
+    if not lows:
+        return None
+    low = (
+        min(item[0] for item in lows),
+        min(item[1] for item in lows),
+        min(item[2] for item in lows),
+    )
+    high = (
+        max(item[0] for item in highs),
+        max(item[1] for item in highs),
+        max(item[2] for item in highs),
+    )
+    return low, high
+
+
+def _body_set_world(obj, matrix):
+    obj.delta_location = (0.0, 0.0, 0.0)
+    obj.delta_rotation_euler = (0.0, 0.0, 0.0)
+    try:
+        obj.delta_rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+    except Exception:
+        pass
+    obj.delta_scale = (1.0, 1.0, 1.0)
+    obj.matrix_world = matrix.copy()
+
+
+def _body_transform_mesh(mesh, matrix):
+    try:
+        mesh.transform(matrix, shape_keys=True)
+        return
+    except TypeError:
+        pass
+    mesh.transform(matrix)
+    keys = getattr(mesh, "shape_keys", None)
+    if not keys:
+        return
+    for block in list(keys.key_blocks)[1:]:
+        for element in block.data:
+            element.co = matrix @ element.co
+
+
+def _body_bake_bones(obj, bake):
+    context = bpy.context
+    previous = context.view_layer.objects.active
+    try:
+        context.view_layer.objects.active = obj
+        kwargs = {"object": obj, "active_object": obj, "selected_objects": [obj]}
+        if hasattr(context, "temp_override"):
+            with context.temp_override(**kwargs):
+                bpy.ops.object.mode_set(mode="EDIT")
+        else:
+            bpy.ops.object.mode_set(mode="EDIT")
+        scale = bake.to_scale()
+        mean = (abs(float(scale.x)) + abs(float(scale.y)) + abs(float(scale.z))) / 3.0 or 1.0
+        for bone in obj.data.edit_bones:
+            bone.head = bake @ bone.head
+            bone.tail = bake @ bone.tail
+            if hasattr(bone, "envelope_distance"):
+                bone.envelope_distance *= mean
+            if hasattr(bone, "bbone_x"):
+                bone.bbone_x *= mean
+            if hasattr(bone, "bbone_z"):
+                bone.bbone_z *= mean
+        if hasattr(context, "temp_override"):
+            with context.temp_override(**kwargs):
+                bpy.ops.object.mode_set(mode="OBJECT")
+        else:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        return True, None
+    except Exception as exc:
+        return False, "%s: armature scale was left on the object (%s)" % (obj.name, exc)
+    finally:
+        try:
+            if getattr(obj, "mode", "OBJECT") != "OBJECT":
+                kwargs = {"object": obj, "active_object": obj}
+                if hasattr(context, "temp_override"):
+                    with context.temp_override(**kwargs):
+                        bpy.ops.object.mode_set(mode="OBJECT")
+                else:
+                    bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+        try:
+            context.view_layer.objects.active = previous
+        except Exception:
+            pass
+
+
+def _body_bake_object(obj, factor, offset, apply_scale, warnings):
+    world = obj.matrix_world.copy()
+    new_full = mathutils.Matrix.Translation(mathutils.Vector(offset)) @ mathutils.Matrix.Scale(factor, 4) @ world
+    if obj.type == "LATTICE" or not apply_scale:
+        _body_set_world(obj, new_full)
+        return "matrix"
+    location, rotation, _scale = new_full.decompose()
+    if rotation.magnitude < 1e-8:
+        rotation = mathutils.Quaternion((1.0, 0.0, 0.0, 0.0))
+    target = mathutils.Matrix.LocRotScale(location, rotation, mathutils.Vector((1.0, 1.0, 1.0)))
+    if obj.type == "EMPTY":
+        _body_set_world(obj, target)
+        return "baked"
+    if obj.type not in {"MESH", "CURVE", "SURFACE", "FONT", "ARMATURE"}:
+        _body_set_world(obj, new_full)
+        return "matrix"
+    try:
+        bake = target.inverted() @ new_full
+    except Exception as exc:
+        _body_set_world(obj, new_full)
+        warnings.append("%s: kept object scale (%s)" % (obj.name, exc))
+        return "matrix"
+    linked = getattr(obj, "library", None) is not None or getattr(getattr(obj, "data", None), "library", None) is not None
+    if linked:
+        _body_set_world(obj, new_full)
+        warnings.append("%s: linked datablock, scale left on the object" % obj.name)
+        return "matrix"
+    if obj.type == "MESH" and obj.data is not None:
+        _body_single_user(obj)
+        _body_transform_mesh(obj.data, bake)
+        _body_set_world(obj, target)
+        return "baked"
+    if obj.type in {"CURVE", "SURFACE", "FONT"} and obj.data is not None and hasattr(obj.data, "transform"):
+        _body_single_user(obj)
+        try:
+            obj.data.transform(bake)
+            _body_set_world(obj, target)
+            return "baked"
+        except Exception as exc:
+            _body_set_world(obj, new_full)
+            warnings.append("%s: curve scale left on the object (%s)" % (obj.name, exc))
+            return "matrix"
+    if obj.type == "ARMATURE" and obj.data is not None:
+        ok, message = _body_bake_bones(obj, bake)
+        if ok:
+            _body_set_world(obj, target)
+            return "baked"
+        _body_set_world(obj, new_full)
+        if message:
+            warnings.append(message)
+        return "matrix"
+    _body_set_world(obj, new_full)
+    return "matrix"
+
+
+def _body_normalize_scene(root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy):
+    mode_error = _body_ensure_object_mode()
+    if mode_error:
+        return {"ok": False, "error": mode_error}
+    objects, error = _body_collect(root)
+    if error:
+        return {"ok": False, "error": error}
+    meshes = [obj for obj in objects if obj.type == "MESH"]
+    if not meshes:
+        return {"ok": False, "error": "no mesh objects to normalize"}
+    bounds = _body_mesh_bounds(meshes)
+    if bounds is None:
+        return {"ok": False, "error": "the meshes have no bounds"}
+    unit = float(bpy.context.scene.unit_settings.scale_length or 1.0)
+    plan = body_scale_plan(
+        bounds[0], bounds[1], axis, target_length_m, scale_factor, unit, ground, center_xy,
+    )
+    if not plan.get("ok"):
+        return {"ok": False, "error": plan.get("error", "could not plan the scale")}
+    parents = {obj: obj.parent for obj in objects}
+    warnings = []
+    constrained = [obj.name for obj in objects if getattr(obj, "constraints", None) and len(obj.constraints)]
+    if constrained:
+        warnings.append(
+            "constraints on %s may override the new transform on the next update"
+            % ", ".join(constrained[:8])
+        )
+    for obj in sorted(objects, key=lambda item: _body_depth(item, parents), reverse=True):
+        world = obj.matrix_world.copy()
+        obj.parent = None
+        obj.matrix_parent_inverse = mathutils.Matrix.Identity(4)
+        _body_set_world(obj, world)
+    baked = []
+    matrix_only = []
+    for obj in objects:
+        try:
+            kind = _body_bake_object(obj, plan["factor"], plan["offset"], apply_scale, warnings)
+        except Exception as exc:
+            warnings.append("%s: %s" % (obj.name, exc))
+            kind = "error"
+        if kind == "baked":
+            baked.append(obj.name)
+        else:
+            matrix_only.append(obj.name)
+    finals = {obj: obj.matrix_world.copy() for obj in objects}
+    for obj in sorted(objects, key=lambda item: _body_depth(item, parents)):
+        parent = parents.get(obj)
+        if parent is None:
+            continue
+        obj.parent = parent
+        obj.matrix_parent_inverse = mathutils.Matrix.Identity(4)
+        _body_set_world(obj, finals[obj])
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+    after_bounds = _body_mesh_bounds(meshes)
+    unit_after = float(bpy.context.scene.unit_settings.scale_length or 1.0)
+    after = plan["after"]
+    if after_bounds is not None:
+        after = bounds_report(after_bounds[0], after_bounds[1], unit_after)
+    max_scale_error = 0.0
+    if apply_scale:
+        for obj in meshes:
+            try:
+                scl = obj.matrix_world.to_scale()
+            except Exception:
+                continue
+            max_scale_error = max(
+                max_scale_error,
+                abs(float(scl.x) - 1.0),
+                abs(float(scl.y) - 1.0),
+                abs(float(scl.z) - 1.0),
+            )
+        if max_scale_error > 1e-3:
+            warnings.append(
+                "some meshes still have a world scale other than 1 (max error %s); bevel and solidify may not be in metres"
+                % max_scale_error
+            )
+    return {
+        "ok": True,
+        "root": root,
+        "object_count": len(objects),
+        "mesh_count": len(meshes),
+        "axis": plan["axis"],
+        "scale_factor": plan["factor"],
+        "apply_scale": apply_scale,
+        "ground": ground,
+        "center_xy": center_xy,
+        "offset": plan["offset"],
+        "unit_scale_meters_per_blender_unit": unit,
+        "before": plan["before"],
+        "after": after,
+        "baked_count": len(baked),
+        "matrix_only_count": len(matrix_only),
+        "baked_objects": baked,
+        "matrix_only_objects": matrix_only,
+        "max_world_scale_error": max_scale_error,
+        "warnings": warnings,
+    }
+
+
+def _body_object_bbox(obj, depsgraph):
+    try:
+        evaluated = obj.evaluated_get(depsgraph)
+        corners = [evaluated.matrix_world @ mathutils.Vector(corner) for corner in evaluated.bound_box]
+    except Exception:
+        corners = [obj.matrix_world @ mathutils.Vector(corner) for corner in obj.bound_box]
+    low = (
+        min(point.x for point in corners),
+        min(point.y for point in corners),
+        min(point.z for point in corners),
+    )
+    high = (
+        max(point.x for point in corners),
+        max(point.y for point in corners),
+        max(point.z for point in corners),
+    )
+    return low, high
+
+
+def _body_poly_counts(mesh):
+    tris = quads = ngons = 0
+    for poly in mesh.polygons:
+        loops = poly.loop_total
+        if loops == 3:
+            tris += 1
+        elif loops == 4:
+            quads += 1
+        elif loops > 4:
+            ngons += 1
+    return len(mesh.vertices), len(mesh.polygons), tris, quads, ngons
+
+
+def _body_boxes_overlap(a_min, a_max, b_min, b_max):
+    return all(a_min[i] <= b_max[i] and a_max[i] >= b_min[i] for i in range(3))
+
+
+def _body_inspect_parts(root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit):
+    objects, error = _body_collect(root)
+    if error:
+        return {"ok": False, "error": error}
+    meshes = [obj for obj in objects if obj.type == "MESH" and obj.data is not None]
+    if not meshes:
+        return {"ok": False, "error": "no mesh objects to inspect"}
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    unit = float(bpy.context.scene.unit_settings.scale_length or 1.0)
+    assembly = _body_mesh_bounds(meshes)
+    if assembly is None:
+        return {"ok": False, "error": "the meshes have no bounds"}
+    center = tuple(0.5 * (assembly[0][i] + assembly[1][i]) for i in range(3))
+    dims = tuple(assembly[1][i] - assembly[0][i] for i in range(3))
+    length_axis = "xyz"[max(range(3), key=lambda i: abs(dims[i]))]
+    tol = symmetry_tol
+    if tol is None:
+        tol = max(1e-4, 0.005 * max(abs(value) for value in dims))
+    origin = 0.0 if symmetry_origin == "world" else center[{"x": 0, "y": 1, "z": 2}[symmetry_axis]]
+    zone_info = body_zone_flags(center, center, forward_axis)
+    filter_low = None if bbox_min is None else tuple(bbox_min)
+    filter_high = None if bbox_max is None else tuple(bbox_max)
+    records = []
+    counts = {"front": 0, "rear": 0, "left": 0, "right": 0, "top": 0, "bottom": 0}
+    materials = {}
+    for obj in meshes:
+        low, high = _body_object_bbox(obj, depsgraph)
+        centroid = tuple(0.5 * (low[i] + high[i]) for i in range(3))
+        flags = body_zone_flags(centroid, center, forward_axis)["flags"]
+        for flag in flags:
+            counts[flag] += 1
+        spans = []
+        span_tol = max(tol, 1e-6)
+        if body_spans(low, high, center, zone_info["forward_index"], span_tol):
+            spans.append("front_rear")
+        if body_spans(low, high, center, zone_info["right_index"], span_tol):
+            spans.append("left_right")
+        if body_spans(low, high, center, 2, span_tol):
+            spans.append("top_bottom")
+        slots = []
+        for index, slot in enumerate(obj.material_slots):
+            mat = slot.material
+            mat_name = None if mat is None else mat.name
+            slots.append({"slot": index, "name": mat_name})
+            if mat_name:
+                materials[mat_name] = materials.get(mat_name, 0) + 1
+        verts, faces, tris, quads, ngons = _body_poly_counts(obj.data)
+        records.append({
+            "name": obj.name,
+            "parent": None if obj.parent is None else obj.parent.name,
+            "materials": slots,
+            "vertices": verts,
+            "faces": faces,
+            "quads": quads,
+            "tris": tris,
+            "ngons": ngons,
+            "bbox_world": {
+                "min": [low[0], low[1], low[2]],
+                "max": [high[0], high[1], high[2]],
+            },
+            "dimensions": [high[0] - low[0], high[1] - low[1], high[2] - low[2]],
+            "centroid": [centroid[0], centroid[1], centroid[2]],
+            "zones": flags,
+            "spans": spans,
+            "_low": low,
+            "_high": high,
+        })
+    symmetry = body_symmetry_pairs(
+        [
+            {"name": row["name"], "centroid": tuple(row["centroid"]), "dimensions": tuple(row["dimensions"])}
+            for row in records
+        ],
+        symmetry_axis,
+        origin,
+        tol,
+    )
+
+    def keep(row):
+        if filter_low is not None and not _body_boxes_overlap(row["_low"], row["_high"], filter_low, filter_high):
+            return False
+        if zone in ("all",):
+            return True
+        if zone == "custom":
+            return filter_low is not None
+        if zone in row["zones"]:
+            return True
+        span_key = {
+            "front": "front_rear",
+            "rear": "front_rear",
+            "left": "left_right",
+            "right": "left_right",
+            "top": "top_bottom",
+            "bottom": "top_bottom",
+        }[zone]
+        return span_key in row["spans"]
+
+    matched = [row for row in records if keep(row)]
+    matched.sort(key=lambda row: row["name"])
+    truncated = len(matched) > limit
+    shown = []
+    for row in matched[:limit]:
+        item = dict(row)
+        item.pop("_low", None)
+        item.pop("_high", None)
+        shown.append(item)
+    other = {}
+    for obj in objects:
+        if obj.type != "MESH":
+            other[obj.type] = other.get(obj.type, 0) + 1
+    return {
+        "ok": True,
+        "root": root,
+        "zone": zone,
+        "forward_axis": forward_axis,
+        "forward_convention": "Blender forward is -Y, right is +X, up is +Z. Pass forward_axis when the model faces another way.",
+        "centroid": "bbox_center",
+        "bounds": "evaluated_bound_box",
+        "mesh_count": len(records),
+        "matched": len(matched),
+        "truncated": truncated,
+        "limit": limit,
+        "other_types": other,
+        "length_axis": length_axis,
+        "assembly": bounds_report(assembly[0], assembly[1], unit),
+        "unit_scale_meters_per_blender_unit": unit,
+        "counts_by_zone": counts,
+        "materials": [
+            {"name": name, "objects": materials[name]}
+            for name in sorted(materials)
+        ],
+        "symmetry_axis": symmetry_axis,
+        "symmetry_origin": origin,
+        "symmetry_tol": tol,
+        "symmetry": symmetry,
+        "parts": shown,
+    }
+
+
+def _body_lattice_index(u, v, w, nu, nv):
+    return (w * nv + v) * nu + u
+
+
+def _body_lattice_rest(u, v, w, nu, nv, nw):
+    def axis(index, count):
+        if count <= 1:
+            return 0.0
+        return float(index) / float(count - 1) - 0.5
+    return mathutils.Vector((axis(u, nu), axis(v, nv), axis(w, nw)))
+
+
+def _body_move_lattice_points(lat_obj, nu, nv, nw, points, symmetry, plane):
+    data = lat_obj.data
+    total = nu * nv * nw
+    if len(data.points) != total:
+        return None, "lattice has %s points, expected %s" % (len(data.points), total)
+    matrix = lat_obj.matrix_world.copy()
+    try:
+        inverse = matrix.inverted()
+        linear_inv = matrix.to_3x3().inverted()
+    except Exception:
+        return None, "lattice matrix is not invertible"
+    explicit = set()
+
+    def resolve(entry):
+        if "uvw" in entry:
+            u, v, w = entry["uvw"]
+            if u >= nu or v >= nv or w >= nw:
+                return None, "uvw %s is outside the %sx%sx%s lattice" % (entry["uvw"], nu, nv, nw)
+            return _body_lattice_index(u, v, w, nu, nv), None
+        index = entry["index"]
+        if index >= total:
+            return None, "lattice index %s is outside the lattice" % index
+        return index, None
+
+    for entry in points:
+        index, error = resolve(entry)
+        if error:
+            return None, error
+        explicit.add(index)
+        point = data.points[index]
+        if "offset" in entry:
+            if entry["space"] == "local":
+                point.co_deform = mathutils.Vector(point.co_deform) + mathutils.Vector(entry["offset"])
+            else:
+                point.co_deform = mathutils.Vector(point.co_deform) + linear_inv @ mathutils.Vector(entry["offset"])
+        elif entry["space"] == "local":
+            point.co_deform = mathutils.Vector(entry["co"])
+        else:
+            point.co_deform = inverse @ mathutils.Vector(entry["co"])
+    moved = list(explicit)
+    if symmetry:
+        for index in list(explicit):
+            u = index % nu
+            v = (index // nu) % nv
+            w = index // (nu * nv)
+            mirror_u = nu - 1 - u
+            mirror_index = _body_lattice_index(mirror_u, v, w, nu, nv)
+            if mirror_index == index:
+                rest = _body_lattice_rest(u, v, w, nu, nv, nw)
+                co = mathutils.Vector(data.points[index].co_deform)
+                data.points[index].co_deform = mathutils.Vector((rest.x, co.y, co.z))
+                continue
+            if mirror_index in explicit:
+                continue
+            rest = _body_lattice_rest(u, v, w, nu, nv, nw)
+            delta_world = matrix.to_3x3() @ (mathutils.Vector(data.points[index].co_deform) - rest)
+            delta_world.x *= -1.0
+            mirror_rest = _body_lattice_rest(mirror_u, v, w, nu, nv, nw)
+            data.points[mirror_index].co_deform = mirror_rest + linear_inv @ delta_world
+            moved.append(mirror_index)
+    return moved, None
+
+
+def _body_deform_lattice(objects, resolution, points, interpolation, symmetry, symmetry_plane, apply, bbox_min, bbox_max, name, use_outside, strength, vertex_group):
+    mode_error = _body_ensure_object_mode()
+    if mode_error:
+        return {"ok": False, "error": mode_error}
+    meshes = []
+    for obj_name in objects:
+        obj = bpy.data.objects.get(obj_name)
+        if obj is None:
+            return {"ok": False, "error": "Object not found: %s" % obj_name}
+        if obj.type != "MESH" or obj.data is None:
+            return {"ok": False, "error": "%s is not a mesh" % obj_name}
+        meshes.append(obj)
+    if vertex_group:
+        missing = [obj.name for obj in meshes if obj.vertex_groups.get(vertex_group) is None]
+        if missing:
+            return {
+                "ok": False,
+                "error": "vertex group %s is missing on %s" % (vertex_group, ", ".join(missing)),
+            }
+    if bbox_min is not None:
+        low = tuple(bbox_min)
+        high = tuple(bbox_max)
+    else:
+        bounds = _body_mesh_bounds(meshes)
+        if bounds is None:
+            return {"ok": False, "error": "the meshes have no bounds"}
+        low, high = bounds
+    if symmetry:
+        low, high = body_expand_mirror_x(low, high, symmetry_plane)
+    size = [max(high[i] - low[i], 1e-5) for i in range(3)]
+    pad = [size[i] * 0.02 for i in range(3)]
+    low = tuple(low[i] - pad[i] for i in range(3))
+    high = tuple(high[i] + pad[i] for i in range(3))
+    center = tuple(0.5 * (low[i] + high[i]) for i in range(3))
+    dimensions = tuple(max(high[i] - low[i], 1e-5) for i in range(3))
+    nu, nv, nw = resolution
+    lattice_data = bpy.data.lattices.new(name or "MCP_Lattice")
+    lattice_data.points_u = int(nu)
+    lattice_data.points_v = int(nv)
+    lattice_data.points_w = int(nw)
+    for suffix in ("u", "v", "w"):
+        if not _body_enum_set(lattice_data, "interpolation_type_%s" % suffix, [interpolation, "KEY_BSPLINE", "KEY_LINEAR"]):
+            bpy.data.lattices.remove(lattice_data)
+            return {"ok": False, "error": "this Blender cannot set lattice interpolation %s" % interpolation}
+    if hasattr(lattice_data, "use_outside"):
+        lattice_data.use_outside = bool(use_outside)
+    lattice_obj = bpy.data.objects.new(_body_unique_name(name or "MCP_Lattice"), lattice_data)
+    _body_link(lattice_obj, meshes[0])
+    lattice_obj.rotation_mode = "XYZ"
+    lattice_obj.rotation_euler = (0.0, 0.0, 0.0)
+    lattice_obj.location = mathutils.Vector(center)
+    lattice_obj.scale = (1.0, 1.0, 1.0)
+    try:
+        bpy.context.view_layer.update()
+        lattice_obj.dimensions = mathutils.Vector(dimensions)
+        bpy.context.view_layer.update()
+    except Exception:
+        lattice_obj.scale = mathutils.Vector(dimensions)
+        try:
+            bpy.context.view_layer.update()
+        except Exception:
+            pass
+    moved, move_error = _body_move_lattice_points(
+        lattice_obj, nu, nv, nw, points or [], symmetry, symmetry_plane,
+    )
+    if move_error:
+        _geom_delete_object(lattice_obj)
+        return {"ok": False, "error": move_error}
+    modifiers = []
+    created = []
+    try:
+        for obj in meshes:
+            modifier = obj.modifiers.new("MCP Lattice", "LATTICE")
+            modifier.object = lattice_obj
+            if hasattr(modifier, "strength"):
+                modifier.strength = strength
+            if vertex_group and hasattr(modifier, "vertex_group"):
+                modifier.vertex_group = vertex_group
+            modifiers.append({"object": obj.name, "modifier": modifier.name})
+            created.append((obj, modifier.name))
+    except Exception as exc:
+        for obj, modifier_name in created:
+            found = obj.modifiers.get(modifier_name)
+            if found is not None:
+                obj.modifiers.remove(found)
+        _geom_delete_object(lattice_obj)
+        return {"ok": False, "error": "could not add the lattice modifier (%s)" % exc}
+    applied = False
+    apply_errors = []
+    if apply:
+        for obj, modifier_name in created:
+            err = _geom_apply_modifier(obj, modifier_name)
+            if err:
+                apply_errors.append("%s: %s" % (obj.name, err))
+        if not apply_errors:
+            applied = True
+            _geom_delete_object(lattice_obj)
+    return {
+        "ok": True,
+        "lattice": None if applied else lattice_obj.name,
+        "resolution": [nu, nv, nw],
+        "interpolation": interpolation,
+        "symmetry": symmetry,
+        "symmetry_plane": symmetry_plane,
+        "use_outside": bool(use_outside),
+        "strength": strength,
+        "applied": applied,
+        "objects": modifiers,
+        "points_moved": len(moved or []),
+        "bbox_world": {"min": list(low), "max": list(high)},
+        "warnings": apply_errors,
+        "note": (
+            "The lattice is non-destructive until apply is true. "
+            "Symmetry mirrors control points across world X and expands the cage so both sides are covered."
+            if symmetry else
+            "The lattice deforms vertices inside its cage. use_outside is false, so the rest of each mesh stays put."
+        ),
+    }
+
+
+def _body_material_index(obj, material):
+    if material is None:
+        return None, None
+    if isinstance(material, int):
+        if material >= len(obj.material_slots):
+            return None, "material slot %s does not exist on %s" % (material, obj.name)
+        return material, None
+    for index, slot in enumerate(obj.material_slots):
+        if slot.material and slot.material.name == material:
+            return index, None
+    return None, "material %s is not on %s" % (material, obj.name)
+
+
+def _body_select_verts(bm, world, matrix, select, material_index):
+    count = len(world)
+    mask = [True] * count
+    if "box" in select:
+        low = select["box"]["min"]
+        high = select["box"]["max"]
+        for index, point in enumerate(world):
+            if not all(low[axis] <= point[axis] <= high[axis] for axis in range(3)):
+                mask[index] = False
+    if "sphere" in select:
+        origin = select["sphere"]["center"]
+        limit = select["sphere"]["radius"] ** 2
+        for index, point in enumerate(world):
+            if not mask[index]:
+                continue
+            dist = sum((point[axis] - origin[axis]) ** 2 for axis in range(3))
+            if dist > limit:
+                mask[index] = False
+    if "normal" in select or material_index is not None:
+        direction = None
+        min_dot = 0.5
+        if "normal" in select:
+            direction = mathutils.Vector(select["normal"]["direction"])
+            if direction.length < 1e-12:
+                return None, "select.normal.direction must be non-zero"
+            direction.normalize()
+            min_dot = select["normal"]["min_dot"]
+        normal_matrix = matrix.inverted().transposed().to_3x3()
+        matched = [False] * count
+        for face in bm.faces:
+            ok = True
+            if direction is not None:
+                normal = normal_matrix @ face.normal
+                if normal.length < 1e-12 or direction.dot(normal.normalized()) < min_dot:
+                    ok = False
+            if ok and material_index is not None and face.material_index != material_index:
+                ok = False
+            if not ok:
+                continue
+            for vert in face.verts:
+                matched[vert.index] = True
+        for index in range(count):
+            mask[index] = mask[index] and matched[index]
+    return [index for index, keep in enumerate(mask) if keep], None
+
+
+def _body_weights(world, selected, radius, falloff):
+    weights = [0.0] * len(world)
+    for index in selected:
+        weights[index] = 1.0
+    if radius is None or radius <= 0 or not selected:
+        return weights
+    cell = float(radius)
+    buckets = {}
+    chosen = []
+    for index in selected:
+        chosen.append(world[index])
+        key = tuple(int(math.floor(world[index][axis] / cell)) for axis in range(3))
+        buckets.setdefault(key, []).append(len(chosen) - 1)
+    for index, point in enumerate(world):
+        if weights[index] >= 1.0:
+            continue
+        key = tuple(int(math.floor(point[axis] / cell)) for axis in range(3))
+        best = None
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for other_index in buckets.get((key[0] + dx, key[1] + dy, key[2] + dz), ()):
+                        other = chosen[other_index]
+                        dist = math.sqrt(sum((point[axis] - other[axis]) ** 2 for axis in range(3)))
+                        if best is None or dist < best:
+                            best = dist
+        if best is None:
+            continue
+        weights[index] = body_falloff_weight(best, radius, falloff)
+    return weights
+
+
+def _body_average_scale(matrix):
+    scale = matrix.to_scale()
+    mean = (abs(float(scale.x)) + abs(float(scale.y)) + abs(float(scale.z))) / 3.0
+    return mean or 1.0
+
+
+def _body_bmesh_bevel(bm, edges, offset, segments):
+    import bmesh
+    kwargs = {
+        "geom": edges,
+        "offset": float(offset),
+        "offset_type": "OFFSET",
+        "segments": int(segments),
+        "profile": 0.5,
+        "clamp_overlap": True,
+    }
+    try:
+        return bmesh.ops.bevel(bm, affect="EDGES", **kwargs)
+    except TypeError:
+        return bmesh.ops.bevel(bm, vertex_only=False, **kwargs)
+
+
+def _body_world_normal(vert, normal_matrix):
+    normal = normal_matrix @ vert.normal
+    if normal.length < 1e-12:
+        return None
+    normal.normalize()
+    return normal
+
+
+def _body_expand_symmetric(world, selected, plane, tol):
+    flags = [(1.0, 0.0, 0.0) if index in selected else None for index in range(len(world))]
+    flags = body_symmetrize_displacements(world, flags, plane, tol)
+    return {index for index, flag in enumerate(flags) if flag is not None}
+
+
+def _body_apply_field(bm, world, disps, inverse):
+    changed = 0
+    bm.verts.ensure_lookup_table()
+    for index, disp in enumerate(disps):
+        if disp is None:
+            continue
+        if abs(disp[0]) + abs(disp[1]) + abs(disp[2]) <= 0.0:
+            continue
+        moved = mathutils.Vector((
+            world[index][0] + disp[0],
+            world[index][1] + disp[1],
+            world[index][2] + disp[2],
+        ))
+        bm.verts[index].co = inverse @ moved
+        changed += 1
+    return changed
+
+
+def _body_shade_smooth(obj):
+    mesh = obj.data
+    # Polygon smooth flags. Blender 4.1 removed the mesh auto-smooth property.
+    if hasattr(mesh, "shade_smooth"):
+        try:
+            mesh.shade_smooth()
+            return
+        except Exception:
+            pass
+    for poly in mesh.polygons:
+        poly.use_smooth = True
+    mesh.update()
+
+
+def _body_add_subsurf(obj, levels):
+    modifier = obj.modifiers.new("MCP Subsurf", "SUBSURF")
+    modifier.levels = int(levels)
+    modifier.render_levels = int(levels)
+    return modifier.name
+
+
+def _body_add_weighted(obj):
+    modifier = obj.modifiers.new("MCP Weighted Normal", "WEIGHTED_NORMAL")
+    if hasattr(modifier, "keep_sharp"):
+        modifier.keep_sharp = True
+    return modifier.name
+
+
+def _body_add_shrinkwrap(obj, target, offset, method, group_name):
+    modifier = obj.modifiers.new("MCP Shrinkwrap", "SHRINKWRAP")
+    modifier.target = target
+    _body_enum_set(modifier, "wrap_method", [method, "NEAREST_SURFACEPOINT"])
+    if hasattr(modifier, "offset"):
+        modifier.offset = float(offset)
+    if method == "PROJECT":
+        for axis_name in ("use_project_x", "use_project_y", "use_project_z"):
+            if hasattr(modifier, axis_name):
+                setattr(modifier, axis_name, True)
+        if hasattr(modifier, "use_positive_direction"):
+            modifier.use_positive_direction = True
+        if hasattr(modifier, "use_negative_direction"):
+            modifier.use_negative_direction = True
+    _body_enum_set(modifier, "wrap_mode", ["OUTSIDE", "ON_SURFACE", "ABOVE_SURFACE"])
+    if group_name and hasattr(modifier, "vertex_group"):
+        modifier.vertex_group = group_name
+    return modifier.name
+
+
+def _body_layer_weights(bm, layer):
+    bm.verts.ensure_lookup_table()
+    weights = []
+    for vert in bm.verts:
+        stored = float(vert[layer])
+        if stored < 0.0:
+            weights.append(0.0)
+        elif stored == 0.0:
+            weights.append(1.0)
+        else:
+            weights.append(max(0.0, min(1.0, stored)))
+    bm.verts.layers.float.remove(layer)
+    return weights
+
+
+def _body_weights_to_group(obj, weights):
+    group = obj.vertex_groups.new(name="MCP_Panel")
+    for index, weight in enumerate(weights):
+        if weight > 0.0:
+            group.add([index], weight, "REPLACE")
+    return group.name
+
+
+def _body_edit_panel(obj, select, transform, value, falloff, radius, center, symmetry, symmetry_plane, shrinkwrap_target, shrinkwrap_offset, shrinkwrap_method, subsurf_levels, weighted_normal, shade_smooth, apply, bevel_segments, extrude_faces):
+    import bmesh
+    mode_error = _body_ensure_object_mode()
+    if mode_error:
+        return {"ok": False, "error": mode_error}
+    target_obj = bpy.data.objects.get(obj)
+    if target_obj is None:
+        return {"ok": False, "error": "Object not found: %s" % obj}
+    if target_obj.type != "MESH" or target_obj.data is None:
+        return {"ok": False, "error": "edit_panel edits mesh objects only"}
+    if getattr(target_obj, "library", None) is not None or getattr(target_obj.data, "library", None) is not None:
+        return {"ok": False, "error": "%s is linked and cannot be edited" % target_obj.name}
+    if target_obj.data.shape_keys is not None:
+        return {
+            "ok": False,
+            "error": "%s has shape keys. Apply or remove them before edit_panel so the edit cannot destroy them." % target_obj.name,
+        }
+    if any(mod.type == "MULTIRES" for mod in target_obj.modifiers):
+        return {"ok": False, "error": "%s has a Multires modifier. edit_panel will not rewrite it." % target_obj.name}
+    wrap_target = None
+    if shrinkwrap_target:
+        wrap_target = bpy.data.objects.get(shrinkwrap_target)
+        if wrap_target is None or wrap_target.type != "MESH":
+            return {"ok": False, "error": "shrinkwrap target %s is not a mesh" % shrinkwrap_target}
+    material_index, material_error = _body_material_index(target_obj, select.get("material"))
+    if material_error:
+        return {"ok": False, "error": material_error}
+    _body_single_user(target_obj)
+    matrix = target_obj.matrix_world.copy()
+    try:
+        inverse = matrix.inverted()
+    except Exception:
+        return {"ok": False, "error": "object matrix is not invertible"}
+    bm = bmesh.new()
+    bm.from_mesh(target_obj.data)
+    try:
+        bm.verts.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        bm.normal_update()
+        world = []
+        for vert in bm.verts:
+            co = matrix @ vert.co
+            world.append((float(co.x), float(co.y), float(co.z)))
+        if not world:
+            return {"ok": False, "error": "%s has no vertices" % target_obj.name}
+        selected, sel_error = _body_select_verts(bm, world, matrix, select, material_index)
+        if sel_error:
+            return {"ok": False, "error": sel_error}
+        if not selected:
+            return {"ok": False, "error": "selection is empty; widen the box, sphere, normal, or material"}
+        before = bounds_report(
+            (
+                min(point[0] for point in world),
+                min(point[1] for point in world),
+                min(point[2] for point in world),
+            ),
+            (
+                max(point[0] for point in world),
+                max(point[1] for point in world),
+                max(point[2] for point in world),
+            ),
+            float(bpy.context.scene.unit_settings.scale_length or 1.0),
+        )
+        if radius is None and selected:
+            picked = [world[index] for index in selected]
+            diagonal = math.sqrt(sum(
+                (max(point[axis] for point in picked) - min(point[axis] for point in picked)) ** 2
+                for axis in range(3)
+            ))
+            radius = 0.2 * diagonal
+        weights = _body_weights(world, selected, radius or 0.0, falloff)
+        plane_tol = max(1e-5, (radius or 0.0) * 1e-4)
+        core = {index for index, weight in enumerate(weights) if weight >= 1.0 - 1e-8}
+        topology = transform in ("inset", "bevel") or (transform == "extrude" and extrude_faces)
+        if symmetry and core and topology:
+            core = _body_expand_symmetric(world, core, symmetry_plane, plane_tol)
+            selected = sorted(core)
+        layer = bm.verts.layers.float.new("mcp_panel")
+        for index, vert in enumerate(bm.verts):
+            if index in core:
+                vert[layer] = 1.0
+            elif weights[index] > 0.0:
+                vert[layer] = weights[index]
+            else:
+                vert[layer] = -1.0
+        changed = 0
+        normal_matrix = matrix.inverted().transposed().to_3x3()
+        if transform in ("translate", "scale") or (transform == "extrude" and not extrude_faces):
+            if center is None:
+                pts = [world[index] for index in core] or [world[index] for index, weight in enumerate(weights) if weight > 0]
+                pivot = tuple(sum(point[axis] for point in pts) / float(len(pts)) for axis in range(3)) if pts else (0.0, 0.0, 0.0)
+            else:
+                pivot = tuple(center)
+            disps = [None] * len(world)
+            for index, weight in enumerate(weights):
+                if weight <= 0.0:
+                    continue
+                if transform == "translate":
+                    disps[index] = (value[0] * weight, value[1] * weight, value[2] * weight)
+                elif transform == "scale":
+                    disps[index] = body_scale_displacement(world[index], pivot, value, weight)
+                else:
+                    normal = _body_world_normal(bm.verts[index], normal_matrix)
+                    if normal is None:
+                        continue
+                    disps[index] = (normal.x * value * weight, normal.y * value * weight, normal.z * value * weight)
+            if symmetry:
+                disps = body_symmetrize_displacements(world, disps, symmetry_plane, plane_tol)
+            changed = _body_apply_field(bm, world, disps, inverse)
+        elif transform == "extrude":
+            for index, weight in enumerate(weights):
+                if weight <= 0.0 or weight >= 1.0:
+                    continue
+                normal = _body_world_normal(bm.verts[index], normal_matrix)
+                if normal is None:
+                    continue
+                moved = mathutils.Vector(world[index]) + normal * (value * weight)
+                bm.verts[index].co = inverse @ moved
+                changed += 1
+            faces = [
+                face for face in bm.faces
+                if face.verts and all(vert.index in core for vert in face.verts)
+            ]
+            if not faces:
+                return {"ok": False, "error": "extrude needs at least one fully selected face, or extrude_faces false"}
+            extruded = bmesh.ops.extrude_face_region(bm, geom=faces)
+            bm.normal_update()
+            for element in extruded.get("geom", []):
+                if not isinstance(element, bmesh.types.BMVert):
+                    continue
+                normal = _body_world_normal(element, normal_matrix)
+                if normal is None:
+                    normal = mathutils.Vector((0.0, 0.0, 1.0))
+                world_co = matrix @ element.co
+                element.co = inverse @ (world_co + normal * value)
+                changed += 1
+        elif transform == "inset":
+            faces = [
+                face for face in bm.faces
+                if face.verts and all(vert.index in core for vert in face.verts)
+            ]
+            if not faces:
+                return {"ok": False, "error": "inset needs at least one fully selected face"}
+            local = float(value) / _body_average_scale(matrix)
+            try:
+                bmesh.ops.inset_region(
+                    bm,
+                    faces=faces,
+                    thickness=local,
+                    depth=0.0,
+                    use_even_offset=True,
+                    use_interpolate=True,
+                )
+            except TypeError:
+                bmesh.ops.inset_region(
+                    bm,
+                    faces=faces,
+                    thickness=local,
+                    depth=0.0,
+                    use_even_offset=True,
+                )
+            changed = len(faces)
+        elif transform == "bevel":
+            edges = [
+                edge for edge in bm.edges
+                if all(vert.index in core for vert in edge.verts)
+            ]
+            if not edges:
+                return {"ok": False, "error": "bevel needs at least one fully selected edge"}
+            local = float(value) / _body_average_scale(matrix)
+            _body_bmesh_bevel(bm, edges, local, bevel_segments)
+            changed = len(edges)
+        bm.normal_update()
+        if wrap_target is not None:
+            group_weights = _body_layer_weights(bm, layer)
+        else:
+            group_weights = None
+            bm.verts.layers.float.remove(layer)
+        bm.to_mesh(target_obj.data)
+        target_obj.data.update()
+    except Exception as exc:
+        return {"ok": False, "error": "edit failed before writing (%s). Mesh left unchanged." % exc}
+    finally:
+        bm.free()
+    group_name = None
+    group_warning = None
+    if group_weights is not None:
+        try:
+            group_name = _body_weights_to_group(target_obj, group_weights)
+        except Exception as exc:
+            group_warning = "shrinkwrap vertex group was not created (%s)" % exc
+    modifiers = []
+    if shade_smooth:
+        _body_shade_smooth(target_obj)
+    if wrap_target is not None and group_name:
+        modifiers.append(_body_add_shrinkwrap(
+            target_obj, wrap_target, shrinkwrap_offset, shrinkwrap_method, group_name,
+        ))
+    if subsurf_levels:
+        modifiers.append(_body_add_subsurf(target_obj, subsurf_levels))
+    if weighted_normal:
+        modifiers.append(_body_add_weighted(target_obj))
+    applied_mods = []
+    apply_errors = []
+    if apply:
+        for modifier_name in list(modifiers):
+            err = _geom_apply_modifier(target_obj, modifier_name)
+            if err:
+                apply_errors.append("%s: %s" % (modifier_name, err))
+            else:
+                applied_mods.append(modifier_name)
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+    after_bounds = _body_mesh_bounds([target_obj])
+    after = None
+    if after_bounds is not None:
+        after = bounds_report(
+            after_bounds[0], after_bounds[1], float(bpy.context.scene.unit_settings.scale_length or 1.0),
+        )
+    return {
+        "ok": True,
+        "object": target_obj.name,
+        "transform": transform,
+        "falloff": falloff,
+        "radius": radius,
+        "selected_vertices": len(selected),
+        "changed_vertices": changed,
+        "symmetry": symmetry,
+        "modifiers": modifiers,
+        "applied_modifiers": applied_mods,
+        "shade_smooth": shade_smooth,
+        "bbox_before": before,
+        "bbox_after": after,
+        "warnings": ([group_warning] if group_warning else []) + apply_errors,
+        "note": (
+            "translate, scale, and extrude use proportional falloff. "
+            "inset and bevel edit the fully selected faces and edges at full width."
+        ),
+    }
+
+
+def _body_loft_profile(name, profiles, guide, resolution, profile_resolution, profile_space, mirror_x, subsurf, solidify, bevel, bevel_segments, shade_smooth, weighted_normal, cap):
+    import bmesh
+    mode_error = _body_ensure_object_mode()
+    if mode_error:
+        return {"ok": False, "error": mode_error}
+    preview, error = body_loft_rows(profiles, guide, resolution, profile_resolution, profile_space)
+    if error:
+        return {"ok": False, "error": error}
+    rows = preview["rows"]
+    closed = preview["closed"]
+    if len(rows) < 2:
+        return {"ok": False, "error": "the loft produced fewer than two stations"}
+    bm = bmesh.new()
+    try:
+        created = []
+        for row in rows:
+            verts = []
+            for point in row:
+                x, y, z = float(point[0]), float(point[1]), float(point[2])
+                if mirror_x and abs(x) <= 1e-5:
+                    x = 0.0
+                verts.append(bm.verts.new((x, y, z)))
+            created.append(verts)
+        bm.verts.ensure_lookup_table()
+        width = len(created[0])
+        for i in range(len(created) - 1):
+            for j in range(width - 1):
+                try:
+                    bm.faces.new((created[i][j], created[i][j + 1], created[i + 1][j + 1], created[i + 1][j]))
+                except ValueError:
+                    pass
+            if closed and width > 2:
+                try:
+                    bm.faces.new((created[i][width - 1], created[i][0], created[i + 1][0], created[i + 1][width - 1]))
+                except ValueError:
+                    pass
+        capped = False
+        if cap and closed:
+            for row, flip in ((created[0], True), (created[-1], False)):
+                center = mathutils.Vector((0.0, 0.0, 0.0))
+                for vert in row:
+                    center += vert.co
+                center /= float(len(row))
+                hub = bm.verts.new(center)
+                for j in range(len(row)):
+                    a = row[j]
+                    b = row[(j + 1) % len(row)]
+                    try:
+                        if flip:
+                            bm.faces.new((b, a, hub))
+                        else:
+                            bm.faces.new((a, b, hub))
+                    except ValueError:
+                        pass
+            capped = True
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+        bm.normal_update()
+        if not bm.faces:
+            return {"ok": False, "error": "the loft did not produce any faces"}
+        mesh = bpy.data.meshes.new(name or "MCP_Loft")
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.update()
+    obj = bpy.data.objects.new(_body_unique_name(name or "MCP_Loft"), mesh)
+    _body_link(obj)
+    obj.location = (0.0, 0.0, 0.0)
+    obj.rotation_euler = (0.0, 0.0, 0.0)
+    obj.scale = (1.0, 1.0, 1.0)
+    if shade_smooth:
+        _body_shade_smooth(obj)
+    modifiers = []
+    if mirror_x:
+        modifier = obj.modifiers.new("MCP Mirror", "MIRROR")
+        modifier.use_axis[0] = True
+        modifier.use_axis[1] = False
+        modifier.use_axis[2] = False
+        if hasattr(modifier, "use_clip"):
+            modifier.use_clip = True
+        if hasattr(modifier, "use_mirror_merge"):
+            modifier.use_mirror_merge = True
+        if hasattr(modifier, "merge_threshold"):
+            modifier.merge_threshold = 1e-4
+        if hasattr(modifier, "use_bisect_axis"):
+            modifier.use_bisect_axis[0] = True
+        if hasattr(modifier, "use_bisect_flip_axis"):
+            modifier.use_bisect_flip_axis[0] = False
+        modifiers.append(modifier.name)
+    if solidify > 0:
+        modifier = obj.modifiers.new("MCP Solidify", "SOLIDIFY")
+        modifier.thickness = float(solidify)
+        if hasattr(modifier, "offset"):
+            modifier.offset = 0.0
+        if hasattr(modifier, "use_even_offset"):
+            modifier.use_even_offset = True
+        modifiers.append(modifier.name)
+    if bevel > 0:
+        modifier = obj.modifiers.new("MCP Bevel", "BEVEL")
+        modifier.width = float(bevel)
+        if hasattr(modifier, "segments"):
+            modifier.segments = int(bevel_segments)
+        _body_enum_set(modifier, "affect", ["EDGES"])
+        _body_enum_set(modifier, "limit_method", ["ANGLE"])
+        if hasattr(modifier, "angle_limit"):
+            modifier.angle_limit = math.radians(40.0)
+        modifiers.append(modifier.name)
+    if subsurf > 0:
+        modifiers.append(_body_add_subsurf(obj, subsurf))
+    if weighted_normal:
+        modifiers.append(_body_add_weighted(obj))
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+    bounds = _body_mesh_bounds([obj])
+    report = None
+    if bounds is not None:
+        report = bounds_report(bounds[0], bounds[1], float(bpy.context.scene.unit_settings.scale_length or 1.0))
+    return {
+        "ok": True,
+        "object": obj.name,
+        "vertices": len(mesh.vertices),
+        "faces": len(mesh.polygons),
+        "stations": len(rows),
+        "profile_vertices": len(rows[0]),
+        "closed": closed,
+        "capped": capped,
+        "profile_space": preview["profile_space"],
+        "mirror_x": mirror_x,
+        "modifiers": modifiers,
+        "shade_smooth": shade_smooth,
+        "bbox_world": report,
+        "origin": [0.0, 0.0, 0.0],
+        "note": (
+            "Vertices are in world space and the object scale is 1, so solidify, bevel, and subsurf "
+            "distances are metres after normalize_scene. mirror_x clips and bisects on world X."
+        ),
+    }
+
+
+def _body_png(pixels):
+    import numpy as np
+    height, width = int(pixels.shape[0]), int(pixels.shape[1])
+    flat = np.asarray(pixels, dtype=np.float32).reshape(-1)
+    image = bpy.data.images.new(".mcp_compare", width, height, alpha=True)
+    path = os.path.join(tempfile.gettempdir(), "mcp_compare_%s.png" % uuid.uuid4().hex)
+    try:
+        image.pixels.foreach_set(flat)
+        image.filepath_raw = path
+        image.file_format = "PNG"
+        image.save()
+        with open(path, "rb") as handle:
+            data = handle.read()
+    finally:
+        bpy.data.images.remove(image)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return base64.b64encode(data).decode("ascii"), width, height
+
+
+def _body_resize(pixels, dst_w, dst_h):
+    import numpy as np
+    src_h, src_w = int(pixels.shape[0]), int(pixels.shape[1])
+    if src_w == dst_w and src_h == dst_h:
+        return pixels
+    ys = np.linspace(0, src_h - 1, dst_h).astype(np.int32)
+    xs = np.linspace(0, src_w - 1, dst_w).astype(np.int32)
+    return np.ascontiguousarray(pixels[ys][:, xs])
+
+
+def _body_draw_pixels(space, region, view_matrix, window_matrix, size):
+    import gpu
+    import numpy as np
+    offscreen = gpu.types.GPUOffScreen(size, size)
+    try:
+        offscreen.draw_view3d(
+            bpy.context.scene,
+            bpy.context.view_layer,
+            space,
+            region,
+            view_matrix,
+            window_matrix,
+            do_color_management=True,
+        )
+        buf = offscreen.texture_color.read()
+    finally:
+        offscreen.free()
+    buf.dimensions = size * size * 4
+    pixels = np.asarray(buf, dtype=np.float32).reshape(size, size, 4) / 255.0
+    encoded, width, height = _body_png(pixels)
+    return encoded, pixels, width, height
+
+
+def _body_pick_matcap():
+    prefs = getattr(bpy.context, "preferences", None)
+    if prefs is None:
+        return None
+    lights = [sl for sl in prefs.studio_lights if getattr(sl, "type", None) == "MATCAP"]
+    if not lights:
+        return None
+    for token in ("clay", "ceramic", "studio", "brown"):
+        for sl in lights:
+            if token in sl.name.lower():
+                return sl.name
+    return lights[0].name
+
+
+def _body_enum_assign(obj, attr, candidates, saved):
+    prop = obj.bl_rna.properties.get(attr) if hasattr(obj, "bl_rna") else None
+    available = None
+    if prop is not None and getattr(prop, "enum_items", None):
+        available = {item.identifier for item in prop.enum_items}
+    for name in candidates:
+        if available is not None and name not in available:
+            continue
+        _geom_set_attr(obj, attr, name, saved)
+        return
+
+
+def _body_apply_shading(space, shading, saved):
+    shade = space.shading
+    overlay = space.overlay
+    _geom_set_attr(shade, "type", "SOLID", saved)
+    if shading == "matcap":
+        _geom_set_attr(shade, "light", "MATCAP", saved)
+        matcap = _body_pick_matcap()
+        if matcap:
+            _geom_set_attr(shade, "studio_light", matcap, saved)
+    else:
+        _geom_set_attr(shade, "light", "STUDIO", saved)
+        _geom_set_attr(shade, "color_type", "SINGLE", saved)
+        _geom_set_attr(shade, "single_color", (0.78, 0.76, 0.72), saved)
+        _geom_set_attr(shade, "show_cavity", True, saved)
+        _body_enum_assign(shade, "cavity_type", ["BOTH", "WORLD", "SCREEN"], saved)
+    _geom_set_attr(shade, "show_xray", False, saved)
+    _geom_set_attr(shade, "show_shadows", False, saved)
+    _geom_set_attr(shade, "show_backface_culling", False, saved)
+    for attr in (
+        "show_floor", "show_ortho_grid", "show_axis_x", "show_axis_y", "show_axis_z",
+        "show_cursor", "show_extras", "show_relationship_lines", "show_bones", "show_outline_selected",
+    ):
+        _geom_set_attr(overlay, attr, False, saved)
+    wires = shading in ("wire", "solid_wire")
+    _geom_set_attr(overlay, "show_overlays", True if wires else False, saved)
+    _geom_set_attr(overlay, "show_wireframes", wires, saved)
+    if wires:
+        _geom_set_attr(overlay, "wireframe_threshold", 1.0, saved)
+        _geom_set_attr(overlay, "wireframe_opacity", 0.45, saved)
+
+
+def _body_load_reference(path):
+    if not isinstance(path, str) or "://" in path:
+        return None, "reference_image must be a local file path"
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix not in IMAGE_EXTENSIONS:
+        return None, "reference_image must be an image file"
+    if not os.path.isfile(path):
+        return None, "reference image not found: %s" % path
+    if os.path.getsize(path) > 40 * 1024 * 1024:
+        return None, "reference image is larger than 40 MB"
+    import numpy as np
+    image = bpy.data.images.load(path, check_existing=False)
+    try:
+        width, height = int(image.size[0]), int(image.size[1])
+        if width < 1 or height < 1 or width * height > 16000000:
+            return None, "reference image dimensions are not usable"
+        buf = np.empty(width * height * 4, dtype=np.float32)
+        image.pixels.foreach_get(buf)
+        return {"pixels": buf.reshape(height, width, 4), "width": width, "height": height}, None
+    finally:
+        bpy.data.images.remove(image)
+
+
+def _body_contact_sheet(buffers, reference, size):
+    import numpy as np
+    ref_h = size
+    ref_w = max(1, int(round(ref_h * (reference["width"] / float(reference["height"])))))
+    ref = _body_resize(reference["pixels"], ref_w, ref_h)
+    gap = 8
+    sheet_w = ref_w + gap + len(buffers) * size + gap * max(0, len(buffers) - 1)
+    sheet_h = size
+    canvas = np.full((sheet_h, sheet_w, 4), 0.16, dtype=np.float32)
+    canvas[:, :, 3] = 1.0
+    canvas[:, 0:ref_w, :] = ref
+    cursor = ref_w + gap
+    for buf in buffers:
+        canvas[:, cursor:cursor + size, :] = buf
+        cursor += size + gap
+    if sheet_w > 4096:
+        canvas = _body_resize(canvas, 4096, max(1, int(round(sheet_h * (4096.0 / sheet_w)))))
+    encoded, width, height = _body_png(canvas)
+    return {"png_base64": encoded, "width": width, "height": height, "views": len(buffers)}
+
+
+def _body_one_compare(name, eye_dir, up_dir, targets, space, region, size):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    points = _geom_bound_points(targets, depsgraph)
+    camera = None
+    try:
+        center = sum(points, mathutils.Vector()) / len(points)
+        radius = max((point - center).length for point in points)
+        radius = max(radius, 0.05)
+        direction = mathutils.Vector(eye_dir).normalized()
+        distance = max(radius * 3.0, 1.0)
+        eye = center + direction * distance
+        matrix = _geom_look_matrix(eye, center, mathutils.Vector(up_dir))
+        inverse = matrix.inverted()
+        local = [inverse @ point for point in points]
+        half = max(max(abs(point.x) for point in local), max(abs(point.y) for point in local), 0.01)
+        ortho = half * 2.0 * 1.12
+        camera_data = bpy.data.cameras.new(".mcp_compare_cam")
+        camera = bpy.data.objects.new(".mcp_compare_cam", camera_data)
+        bpy.context.scene.collection.objects.link(camera)
+        camera.matrix_world = matrix
+        camera.rotation_mode = "XYZ"
+        camera_data.type = "ORTHO"
+        camera_data.ortho_scale = ortho
+        camera_data.clip_start = max(0.001, distance - radius * 4.0)
+        camera_data.clip_end = distance + radius * 6.0
+        deps = bpy.context.evaluated_depsgraph_get()
+        encoded, pixels, width, height = _body_draw_pixels(
+            space, region, camera.matrix_world.inverted(),
+            camera_data.calc_matrix_camera(deps, x=size, y=size), size,
+        )
+        rotation = camera.rotation_euler
+        quaternion = camera.rotation_quaternion
+        forward = camera.matrix_world.to_3x3() @ mathutils.Vector((0.0, 0.0, -1.0))
+        up_world = camera.matrix_world.to_3x3() @ mathutils.Vector((0.0, 1.0, 0.0))
+        return {
+            "preset": name,
+            "width": width,
+            "height": height,
+            "png_base64": encoded,
+            "overlay_grid": False,
+            "shading_note": "surface inspection; not a measurement view",
+            "camera": {
+                "location": [float(camera.location.x), float(camera.location.y), float(camera.location.z)],
+                "rotation_euler_xyz_rad": [float(rotation.x), float(rotation.y), float(rotation.z)],
+                "rotation_euler_xyz_deg": [
+                    math.degrees(float(rotation.x)),
+                    math.degrees(float(rotation.y)),
+                    math.degrees(float(rotation.z)),
+                ],
+                "rotation_quaternion_wxyz": [
+                    float(quaternion.w), float(quaternion.x), float(quaternion.y), float(quaternion.z),
+                ],
+                "direction": [float(forward.x), float(forward.y), float(forward.z)],
+                "up": [float(up_world.x), float(up_world.y), float(up_world.z)],
+                "look_at": [float(center.x), float(center.y), float(center.z)],
+                "projection": "ORTHO",
+                "ortho_scale": float(camera_data.ortho_scale),
+                "lens_axis": "-Z",
+            },
+        }, pixels, None
+    except Exception as exc:
+        return None, None, str(exc)
+    finally:
+        _geom_delete_object(camera)
+
+
+def _body_compare_views(preset, obj, shading, max_size, reference_image, hide_lattices):
+    names = list(_BODY_COMPARE_ALL) if preset == "all" else [preset]
+    for name in names:
+        if name not in _BODY_COMPARE_EYE:
+            return {"ok": False, "error": "unknown compare preset %s" % name}
+    _area, space, region = _geom_find_view3d()
+    if space is None:
+        return {"ok": False, "error": "No 3D viewport is open in Blender, so a comparison view cannot be drawn."}
+    targets, error = _geom_targets(obj)
+    if error:
+        return {"ok": False, "error": error}
+    saved = []
+    hidden = []
+    _body_apply_shading(space, shading, saved)
+    if hide_lattices:
+        for item in bpy.context.scene.objects:
+            if item.type == "LATTICE":
+                try:
+                    hidden.append((item, item.hide_get()))
+                    item.hide_set(True)
+                except Exception:
+                    pass
+    views = []
+    buffers = []
+    reference_error = None
+    try:
+        for name in names:
+            eye_dir, up_dir = _BODY_COMPARE_EYE[name]
+            view, pixels, view_error = _body_one_compare(name, eye_dir, up_dir, targets, space, region, max_size)
+            if view_error:
+                views.append({"preset": name, "error": view_error, "overlay_grid": False})
+                continue
+            view["shading"] = shading
+            views.append(view)
+            buffers.append(pixels)
+        sheet = None
+        if reference_image:
+            reference, reference_error = _body_load_reference(reference_image)
+            if reference is not None and buffers:
+                try:
+                    sheet = _body_contact_sheet(buffers, reference, max_size)
+                except Exception as exc:
+                    reference_error = "contact sheet failed (%s)" % exc
+    finally:
+        for item, was_hidden in hidden:
+            try:
+                item.hide_set(was_hidden)
+            except Exception:
+                pass
+        _geom_restore_attrs(saved)
+    return {
+        "ok": any("png_base64" in view for view in views) or (isinstance(sheet, dict)),
+        "preset": preset,
+        "object": obj,
+        "shading": shading,
+        "overlay_grid": False,
+        "hide_lattices": hide_lattices,
+        "reference_image": reference_image,
+        "reference_error": reference_error,
+        "contact_sheet": sheet,
+        "views": views,
+        "note": (
+            "Clay, matcap, and solid-plus-wire frames are for silhouette and surface flow. "
+            "Measurement views stay on the views tool."
+        ),
+    }
+
 class BlenderMCPServer:
     def __init__(self, host='localhost', port=9876):
         self.host = host
@@ -3742,6 +6664,12 @@ class BlenderMCPServer:
             "repair_mesh": self.repair_mesh,
             "capture_views": self.capture_views,
             "measure_batch": self.measure_batch,
+            "normalize_scene": self.normalize_scene,
+            "inspect_parts": self.inspect_parts,
+            "deform_lattice": self.deform_lattice,
+            "edit_panel": self.edit_panel,
+            "loft_profile": self.loft_profile,
+            "compare_views": self.compare_views,
         }
 
         # Add Polyhaven handlers only if enabled
@@ -3885,6 +6813,75 @@ class BlenderMCPServer:
         """Inspect several objects and fit the requested pairs in one call."""
         return _geom_measure_batch(objects, pairs, contact_tol, bool(include_mesh), bool(all_meshes))
 
+
+    def normalize_scene(self, root=None, target_length_m=None, axis="x", scale_factor=None,
+                        apply_scale=True, ground=False, center_xy=False):
+        """Scale a hierarchy to a real-world length and bake the scale into the meshes."""
+        params, error = prepare_normalize(
+            root, target_length_m, axis, scale_factor, apply_scale, ground, center_xy,
+        )
+        if error:
+            return {"ok": False, "error": error}
+        return _body_normalize_scene(**params)
+
+    def inspect_parts(self, root=None, zone="all", forward_axis="-Y", bbox_min=None, bbox_max=None,
+                      symmetry_axis="x", symmetry_tol=None, symmetry_origin="center", limit=500):
+        """Summarize meshes by zone, material, topology, bounds, and X/Y/Z symmetry."""
+        params, error = prepare_inspect_parts(
+            root, zone, forward_axis, bbox_min, bbox_max, symmetry_axis, symmetry_tol, symmetry_origin, limit,
+        )
+        if error:
+            return {"ok": False, "error": error}
+        return _body_inspect_parts(**params)
+
+    def deform_lattice(self, objects=None, resolution=None, points=None, interpolation="KEY_BSPLINE",
+                       symmetry=True, symmetry_plane=0.0, apply=False, bbox_min=None, bbox_max=None,
+                       name=None, use_outside=False, strength=1.0, vertex_group=None):
+        """FFD lattice over meshes. Symmetry mirrors control points across world X."""
+        params, error = prepare_deform_lattice(
+            objects, resolution, points, interpolation, symmetry, symmetry_plane, apply,
+            bbox_min, bbox_max, name, use_outside, strength, vertex_group,
+        )
+        if error:
+            return {"ok": False, "error": error}
+        return _body_deform_lattice(**params)
+
+    def edit_panel(self, obj=None, select=None, transform="translate", value=None, falloff="SMOOTH",
+                   radius=None, center=None, symmetry=False, symmetry_plane=0.0, shrinkwrap_target=None,
+                   shrinkwrap_offset=0.0, shrinkwrap_method="NEAREST_SURFACEPOINT", smooth=False,
+                   subsurf_levels=0, weighted_normal=False, shade_smooth=False, apply=False,
+                   bevel_segments=2, extrude_faces=True):
+        """Proportional edit of a region, with optional shrinkwrap and non-destructive smoothing."""
+        params, error = prepare_edit_panel(
+            obj, select, transform, value, falloff, radius, center, symmetry, symmetry_plane,
+            shrinkwrap_target, shrinkwrap_offset, shrinkwrap_method, smooth, subsurf_levels,
+            weighted_normal, shade_smooth, apply, bevel_segments, extrude_faces,
+        )
+        if error:
+            return {"ok": False, "error": error}
+        return _body_edit_panel(**params)
+
+    def loft_profile(self, name="MCP_Loft", profiles=None, guide=None, resolution=0,
+                     profile_resolution=None, profile_space=None, mirror_x=False, subsurf=1,
+                     solidify=0.0, bevel=0.0, bevel_segments=2, shade_smooth=True,
+                     weighted_normal=True, cap=False):
+        """Loft cross-sections into a smooth surface with optional mirror, solidify, bevel, and subsurf."""
+        params, error = prepare_loft(
+            name, profiles, guide, resolution, profile_resolution, profile_space, mirror_x,
+            subsurf, solidify, bevel, bevel_segments, shade_smooth, weighted_normal, cap,
+        )
+        if error:
+            return {"ok": False, "error": error}
+        return _body_loft_profile(**params)
+
+    def compare_views(self, preset="three_quarter", obj=None, shading="clay", max_size=768,
+                      reference_image=None, hide_lattices=True):
+        """Clay, matcap, or solid-plus-wire cameras, with an optional reference contact sheet."""
+        params, error = prepare_compare_views(preset, obj, shading, max_size, reference_image, hide_lattices)
+        if error:
+            return {"ok": False, "error": error}
+        return _body_compare_views(**params)
+
     def get_addon_info(self):
         """Version/capability handshake for the MCP server (and install tooling)."""
         return {
@@ -3914,6 +6911,12 @@ class BlenderMCPServer:
                 "repair_mesh",
                 "capture_views",
                 "measure_batch",
+                "normalize_scene",
+                "inspect_parts",
+                "deform_lattice",
+                "edit_panel",
+                "loft_profile",
+                "compare_views",
             ]),
             "blender_version": bpy.app.version_string,
             "premium_generators": premium_enabled_generators(),

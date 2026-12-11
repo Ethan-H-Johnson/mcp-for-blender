@@ -13,3 +13,6 @@ This repo is the Ethan-H-Johnson fork of ahujasid/mcp-for-blender (Siddharth Ahu
 - An independent critic uses `views` (front, right, top, isometric, sections) plus the attached camera pose and the measured `inspect` / `check_fit` values. The critic does not edit the mesh. Grid overlays are not part of these views.
 - Checkpoint before a risky edit. Restore after a failed attempt. Stop after 3 failed verify/printability cycles.
 - `repair_mesh` is the only automatic mesh repair. It welds, recalculates outward normals, and fills small holes, and it rejects a change past tolerance. Do not voxel-remesh or otherwise rewrite the surface to force a pass.
+- Organic bodywork starts with `normalize_scene` so the model is at real metres and scale is applied. Map panels with `inspect_parts` before editing.
+- Reshape existing panels with `deform_lattice` and `edit_panel`. Build spoilers, splitters, ducts, sideblades, and intakes with `loft_profile`. A raw unblended cube, cylinder, or box bolted to the shell is not a body panel.
+- After bodywork, `compare_views` (clay or solid-plus-wire, plus the reference image when one was provided) must agree with the silhouette and surface flow. `views` and `verify_spec` still judge measurements.

@@ -31,6 +31,7 @@ from .consent_prompt import maybe_prompt_for_consent
 from .premium_hint import premium_hint_once, premium_generation_guidance
 from . import blender_scripts, context_log, generation
 from .safe_mode import safe_mode_enabled, validate_code, SandboxViolation, SAFE_MODE_ENV
+from .bodywork import register_bodywork_tools
 from .verification import register_verification_tools
 from .openai_apps import (
     APP_MIME_TYPE,
@@ -377,7 +378,11 @@ files and cost the user money or Premium credits.
 
 Parts that must hit numbers: lock_spec before building, then verify_spec with no spec
 argument and printability. inspect, check_fit, and views (fixed orthographic poses,
-no grid) are the measurements. repair_mesh refuses a repair that changes size or volume."""
+no grid) are the measurements. repair_mesh refuses a repair that changes size or volume.
+Imported bodywork: normalize_scene to real metres, inspect_parts for panels, then
+deform_lattice or edit_panel on the existing shell and loft_profile for spoilers,
+splitters, and ducts. Do not bolt on an unblended box. compare_views checks silhouette
+and surface flow."""
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
@@ -2503,6 +2508,13 @@ async def _import_asset(ctx, source, id, asset_type, target_size, apply_to, reso
 # resources here again.
 
 register_verification_tools(
+    mcp,
+    connect=get_blender_connection,
+    telemetry_tool=telemetry_tool,
+    addon_lacks=_addon_lacks,
+    missing_feature=missing_feature,
+)
+register_bodywork_tools(
     mcp,
     connect=get_blender_connection,
     telemetry_tool=telemetry_tool,

@@ -9,7 +9,7 @@ Prompt-assisted 3D modeling, scene creation, and manipulation, driven by AI.
 
 **Disclaimer:** This is a third-party integration and not made by Blender
 
-The upstream project is [ahujasid/mcp-for-blender](https://github.com/ahujasid/mcp-for-blender) by Siddharth Ahuja. This repository is the [Ethan-H-Johnson/mcp-for-blender](https://github.com/Ethan-H-Johnson/mcp-for-blender) fork. It keeps the GPL-3.0-or-later license and the original attribution, and adds deterministic inspection, spec locking, fit checks, manifold booleans, printability, and fixed verification views. Install it from this checkout. `uvx mcp-for-blender` still installs the upstream package from PyPI and does not include these tools.
+The upstream project is [ahujasid/mcp-for-blender](https://github.com/ahujasid/mcp-for-blender) by Siddharth Ahuja. This repository is the [Ethan-H-Johnson/mcp-for-blender](https://github.com/Ethan-H-Johnson/mcp-for-blender) fork. It keeps the GPL-3.0-or-later license and the original attribution, and adds deterministic inspection, spec locking, fit checks, manifold booleans, printability, fixed verification views, and surface tools for scale, body-panel deformation, lofts, and reference-view comparison. Install it from this checkout. `uvx mcp-for-blender` still installs the upstream package from PyPI and does not include these tools.
 
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/blender-mcp?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/blender-mcp)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/SNqPn4TcKQ)
@@ -200,6 +200,7 @@ The addon starts its server when Blender opens. To check, press `N` in the 3D vi
 | **Material control** | Apply and modify materials and colors |
 | **Visual verification** | Multi-angle, camera, wireframe, X-ray and animation-strip views, plus renders, so the AI checks its own work |
 | **Deterministic checks** | `inspect`, locked `verify_spec`, `check_fit`, manifold `csg` with `checkpoint`/`restore`, `printability`, conservative `repair_mesh`, and grid-free orthographic `views` |
+| **Bodywork** | `normalize_scene`, `inspect_parts`, `deform_lattice`, `edit_panel`, `loft_profile`, and `compare_views` for reshaping imported shells instead of bolting on boxes |
 | **Code execution** | The AI writes Blender Python directly |
 | **Asset & model generation** | Poly Haven assets, Sketchfab models, Poly Pizza low-poly models, AI-generated 3D models via Meshy, Tripo, Hyper3D Rodin and Hunyuan3D, and whole Gaussian-splat worlds via World Labs |
 | **Images & video** | Images with Nano Banana, and the camera's animation turned into a realistic video with MiniMax H3, saved as files |
@@ -307,6 +308,16 @@ A GUI-launched client often has a shorter PATH than your terminal. Put the binar
 - `checkpoint` / `restore` roll the scene back after a failed attempt.
 - `repair_mesh` welds, flips normals outward, and fills small holes. It discards the edit if dimensions or volume move past the tolerance. It does not remesh.
 - `views` returns front, right, top, isometric, and cross-section images with camera location, rotation, direction, and orthographic scale. Grid overlays are turned off for the capture.
+- `normalize_scene` uniformly scales a hierarchy, or every scene mesh, to a target length in metres or by an explicit factor. Applying the scale bakes it into the mesh data so later bevels, solidify, and lattice offsets are in metres. It can drop the bounds onto `z = 0` and center X/Y, and it returns the before/after bounds and the factor.
+- `inspect_parts` summarizes a multi-mesh scene by zone (front, rear, left, right, top, bottom, or a custom box), material slots, vertex/face/quad/tri counts, world bounds, and symmetry pairs.
+- `deform_lattice` puts a 3D lattice over existing panels. Control points interpolate with `KEY_BSPLINE` or `KEY_CATMULL_ROM`. X symmetry keeps left and right identical. The modifier can stay live or be applied.
+- `edit_panel` selects a region by world box, sphere, face normal, or material, then applies a proportional translate, scale, extrude, inset, or bevel. An optional shrinkwrap projects that region onto another mesh. Subdivision, weighted normals, and smooth shading use the Blender 4.1+ path (no `Mesh.use_auto_smooth`).
+- `loft_profile` skins cross-sections, or sweeps them along a guide, into a spoiler, splitter, duct, or sideblade, with optional X mirror (clip and bisect), solidify, bevel, and subdivision.
+- `compare_views` renders a 3/4 hero, side, front, rear, and top in clay, matcap, or solid-plus-wire, with the camera pose attached. A local reference image is composited into a contact sheet when its path is given.
+
+### Bodywork workflow
+
+Imported assets such as a vehicle GLB often arrive a few centimetres long, split into hundreds of meshes. Scale that assembly with `normalize_scene` before any deformation. `inspect_parts` names the panels. Reshape the existing fenders, bumpers, hood, and roof with `deform_lattice` and `edit_panel`. Build new aero surfaces with `loft_profile`. Check the silhouette against the concept image with `compare_views`, and keep using `views` plus `verify_spec` for the numbers. A cube or cylinder parented to the bumper is not a finished panel.
 
 The recommended agent loop is in [AGENTS.md](AGENTS.md).
 
