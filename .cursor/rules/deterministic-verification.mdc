@@ -1,0 +1,15 @@
+---
+description: Deterministic 3D verification workflow for the Blender MCP fork
+alwaysApply: true
+---
+
+# Deterministic verification
+
+This repo is the Ethan-H-Johnson fork of ahujasid/mcp-for-blender (Siddharth Ahuja). License remains GPL-3.0-or-later. Follow AGENTS.md.
+
+- The spec author calls `lock_spec` before anyone builds. Record `job_id` and `spec_hash`.
+- The builder does not redefine the spec. `verify_spec` is called with no spec argument. A different document returns `specification_drift` and is not a pass.
+- Completion requires `verify_spec` gate `pass` on the author's hash and a `printability` report that is manifold, fits the bed, and has no thin-wall warning the spec cares about.
+- An independent critic uses `views` (front, right, top, isometric, sections) plus the attached camera pose and the measured `inspect` / `check_fit` values. The critic does not edit the mesh. Grid overlays are not part of these views.
+- Checkpoint before a risky edit. Restore after a failed attempt. Stop after 3 failed verify/printability cycles.
+- `repair_mesh` is the only automatic mesh repair. It welds, recalculates outward normals, and fills small holes, and it rejects a change past tolerance. Do not voxel-remesh or otherwise rewrite the surface to force a pass.

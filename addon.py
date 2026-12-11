@@ -49,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 19
+ADDON_PROTOCOL_VERSION = 20
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -1388,6 +1388,1902 @@ def _script_context():
         yield
 
 
+# Geometry, printability, booleans, checkpoints, and fixed views.
+# Inserted into addon.py. Runs inside Blender; bpy/bmesh/mathutils exist there.
+# License: GPL-3.0-or-later, same as the rest of this file.
+
+import itertools
+
+_GEOM_OPS = {
+    "UNION": "UNION",
+    "ADD": "UNION",
+    "UNITE": "UNION",
+    "DIFFERENCE": "DIFFERENCE",
+    "SUBTRACT": "DIFFERENCE",
+    "DIFF": "DIFFERENCE",
+    "CUT": "DIFFERENCE",
+    "INTERSECT": "INTERSECT",
+    "INTERSECTION": "INTERSECT",
+    "COMMON": "INTERSECT",
+}
+_GEOM_PROCESSES = {
+    "fdm": {
+        "bed_mm": [250.0, 210.0, 210.0],
+        "min_wall_mm": 0.8,
+        "description": "FDM, conservative 0.8 mm walls",
+    },
+    "sla": {
+        "bed_mm": [150.0, 150.0, 200.0],
+        "min_wall_mm": 0.4,
+        "description": "MSLA/SLA resin",
+    },
+    "sls": {
+        "bed_mm": [165.0, 165.0, 300.0],
+        "min_wall_mm": 0.8,
+        "description": "SLS powder",
+    },
+}
+_GEOM_VIEW_PRESETS = ("front", "right", "top", "isometric", "section_x", "section_y", "section_z")
+_GEOM_VIEW_EYE = {
+    "front": ((0.0, -1.0, 0.0), (0.0, 0.0, 1.0), None),
+    "right": ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), None),
+    "top": ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), None),
+    "isometric": ((1.0, -1.0, 1.0), (0.0, 0.0, 1.0), None),
+    "section_x": ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), "x"),
+    "section_y": ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), "y"),
+    "section_z": ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), "z"),
+}
+_GEOM_MESH_CAP = 40000
+_GEOM_STL_CAP = 200000
+_GEOM_SELF_CAP = 80000
+_GEOM_THICK_CAP = 8000
+_GEOM_HOLE_CAP = 32
+
+
+def _geom_skip(name):
+    return isinstance(name, str) and name.startswith(".mcp_")
+
+
+def _geom_finite(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _geom_dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _geom_cross(a, b):
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _geom_jacobi(cov):
+    """Eigenpairs of a symmetric 3x3. Same algorithm as verification._jacobi_eigen."""
+    a = [row[:] for row in cov]
+    v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    for _ in range(32):
+        p, q, largest = 0, 1, abs(a[0][1])
+        for i, j in ((0, 2), (1, 2)):
+            if abs(a[i][j]) > largest:
+                p, q, largest = i, j, abs(a[i][j])
+        if largest < 1e-15:
+            break
+        app, aqq, apq = a[p][p], a[q][q], a[p][q]
+        if apq == 0.0:
+            break
+        tau = (aqq - app) / (2.0 * apq)
+        root = math.sqrt(1.0 + tau * tau)
+        t = math.copysign(1.0 / (abs(tau) + root), tau) if tau != 0.0 else 1.0
+        c = 1.0 / math.sqrt(1.0 + t * t)
+        s = t * c
+        a[p][p] = app - t * apq
+        a[q][q] = aqq + t * apq
+        a[p][q] = a[q][p] = 0.0
+        for r in range(3):
+            if r == p or r == q:
+                continue
+            arp, arq = a[r][p], a[r][q]
+            a[r][p] = a[p][r] = c * arp - s * arq
+            a[r][q] = a[q][r] = s * arp + c * arq
+        for r in range(3):
+            vip, viq = v[r][p], v[r][q]
+            v[r][p] = c * vip - s * viq
+            v[r][q] = s * vip + c * viq
+    return [a[0][0], a[1][1], a[2][2]], v
+
+
+def _geom_obb(points):
+    identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    if not points:
+        return {"center": [0.0, 0.0, 0.0], "axes": identity, "extents": [0.0, 0.0, 0.0]}
+    count = len(points)
+    mean = [sum(p[i] for p in points) / count for i in range(3)]
+    cov = [[0.0, 0.0, 0.0] for _ in range(3)]
+    for point in points:
+        delta = [point[i] - mean[i] for i in range(3)]
+        for i in range(3):
+            for j in range(i, 3):
+                cov[i][j] += delta[i] * delta[j]
+    for i in range(3):
+        for j in range(i, 3):
+            cov[i][j] /= count
+            cov[j][i] = cov[i][j]
+    values, vectors = _geom_jacobi(cov)
+    order = sorted(range(3), key=lambda index: values[index], reverse=True)
+    axes = [[vectors[row][col] for row in range(3)] for col in order]
+    ordered = [values[index] for index in order]
+    span = max(abs(value) for value in ordered) if ordered else 0.0
+    if span <= 1e-18 or (max(ordered) - min(ordered)) <= 1e-6 * max(1.0, span):
+        axes = [row[:] for row in identity]
+    for index, axis in enumerate(axes):
+        pivot = max(range(3), key=lambda row: abs(axis[row]))
+        if axis[pivot] < 0.0:
+            axes[index] = [-component for component in axis]
+    if _geom_dot(_geom_cross(axes[0], axes[1]), axes[2]) < 0.0:
+        axes[2] = [-component for component in axes[2]]
+    projections = [[_geom_dot([point[i] - mean[i] for i in range(3)], axis) for axis in axes] for point in points]
+    lows = [min(item[i] for item in projections) for i in range(3)]
+    highs = [max(item[i] for item in projections) for i in range(3)]
+    mid = [(lows[i] + highs[i]) / 2.0 for i in range(3)]
+    center = [mean[row] + sum(axes[col][row] * mid[col] for col in range(3)) for row in range(3)]
+    extents = [highs[i] - lows[i] for i in range(3)]
+    return {"center": center, "axes": axes, "extents": extents}
+
+
+def _geom_world_bmesh(obj, depsgraph):
+    import bmesh
+    try:
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+    except Exception:
+        return None
+    if mesh is None:
+        return None
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.transform(evaluated.matrix_world.copy())
+    except Exception:
+        bm.free()
+        try:
+            evaluated.to_mesh_clear()
+        except Exception:
+            pass
+        return None
+    try:
+        evaluated.to_mesh_clear()
+    except Exception:
+        pass
+    bm.normal_update()
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    return bm
+
+
+def _geom_volume(bm):
+    import bmesh
+    tri = bm.copy()
+    try:
+        if tri.faces:
+            bmesh.ops.triangulate(tri, faces=list(tri.faces))
+        return float(tri.calc_volume(signed=True))
+    finally:
+        tri.free()
+
+
+def _geom_triangle_arrays(bm):
+    import bmesh
+    tri = bm.copy()
+    try:
+        if tri.faces:
+            bmesh.ops.triangulate(tri, faces=list(tri.faces))
+        tri.verts.ensure_lookup_table()
+        tri.faces.ensure_lookup_table()
+        vertices = [[float(coord) for coord in vert.co] for vert in tri.verts]
+        faces = []
+        for face in tri.faces:
+            if len(face.verts) == 3:
+                faces.append([vert.index for vert in face.verts])
+        return vertices, faces
+    finally:
+        tri.free()
+
+
+def _geom_boundary_loops(bm):
+    bm.edges.ensure_lookup_table()
+    remaining = {edge for edge in bm.edges if edge.is_boundary}
+    loops = []
+    while remaining:
+        edge = remaining.pop()
+        loop = [edge]
+        start = edge.verts[0]
+        vert = edge.verts[1]
+        seen = {edge}
+        ok = True
+        while vert != start:
+            nxt = [item for item in vert.link_edges if item.is_boundary and item not in seen]
+            if len(nxt) != 1:
+                ok = False
+                break
+            edge = nxt[0]
+            seen.add(edge)
+            remaining.discard(edge)
+            loop.append(edge)
+            vert = edge.other_vert(vert)
+            if len(loop) > 100000:
+                ok = False
+                break
+        if ok and vert == start and loop:
+            loops.append(loop)
+    return loops
+
+
+def _geom_shells(bm):
+    bm.faces.ensure_lookup_table()
+    seen = set()
+    shells = 0
+    for face in bm.faces:
+        if face.index in seen:
+            continue
+        shells += 1
+        stack = [face]
+        seen.add(face.index)
+        while stack:
+            current = stack.pop()
+            for edge in current.edges:
+                for other in edge.link_faces:
+                    if other.index not in seen:
+                        seen.add(other.index)
+                        stack.append(other)
+    return shells
+
+
+def _geom_analyze(bm, keep_thickness=False):
+    """World-space mesh metrics. Counts are exact; thickness is an estimate."""
+    import bmesh
+    from mathutils.bvhtree import BVHTree
+
+    notes = []
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    points = [[float(coord) for coord in vert.co] for vert in bm.verts]
+    if points:
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
+        zs = [point[2] for point in points]
+        low = [min(xs), min(ys), min(zs)]
+        high = [max(xs), max(ys), max(zs)]
+    else:
+        low = [0.0, 0.0, 0.0]
+        high = [0.0, 0.0, 0.0]
+    non_manifold = boundary = wire = degenerate = 0
+    for edge in bm.edges:
+        if edge.is_boundary:
+            boundary += 1
+        elif edge.is_wire or not edge.is_manifold:
+            non_manifold += 1
+            if edge.is_wire:
+                wire += 1
+    for face in bm.faces:
+        if face.calc_area() <= 1e-16:
+            degenerate += 1
+            continue
+        if any((edge.verts[0].co - edge.verts[1].co).length <= 1e-12 for edge in face.edges):
+            degenerate += 1
+    inconsistent = 0
+    for edge in bm.edges:
+        loops = edge.link_loops
+        if len(loops) == 2 and loops[0].vert == loops[1].vert:
+            inconsistent += 1
+    signed = _geom_volume(bm) if bm.faces else 0.0
+    winding_consistent = inconsistent == 0
+    outward = bool(winding_consistent and boundary == 0 and bm.faces and signed >= -1e-15)
+    shells = _geom_shells(bm)
+    manifold = bool(bm.faces) and non_manifold == 0 and boundary == 0 and wire == 0
+    self_intersections = 0
+    self_skipped = False
+    min_thickness = None
+    thickness_samples = []
+    thickness_values = None
+    sampled = False
+    tri = bm.copy()
+    try:
+        if tri.faces:
+            bmesh.ops.triangulate(tri, faces=list(tri.faces))
+        tri.faces.ensure_lookup_table()
+        tri.verts.ensure_lookup_table()
+        face_count = len(tri.faces)
+        if face_count == 0:
+            notes.append("Mesh has no faces.")
+        elif face_count > _GEOM_SELF_CAP:
+            self_intersections = None
+            self_skipped = True
+            notes.append(
+                f"Self-intersection test skipped at {face_count} triangles (limit {_GEOM_SELF_CAP})."
+            )
+        else:
+            tree = BVHTree.FromBMesh(tri, epsilon=0.0)
+            ids = [frozenset(vert.index for vert in face.verts) for face in tri.faces]
+            for i, j in tree.overlap(tree):
+                if i >= j:
+                    continue
+                if ids[i] & ids[j]:
+                    continue
+                self_intersections += 1
+        if tri.faces:
+            tree = BVHTree.FromBMesh(tri, epsilon=0.0)
+            faces = list(tri.faces)
+            if len(faces) > _GEOM_THICK_CAP:
+                step = max(1, math.ceil(len(faces) / _GEOM_THICK_CAP))
+                faces = faces[::step][:_GEOM_THICK_CAP]
+                sampled = True
+                notes.append(
+                    "Minimum wall thickness is estimated from a deterministic stride of face centers."
+                )
+            thicknesses = []
+            for face in faces:
+                normal = face.normal
+                if normal.length < 1e-12:
+                    continue
+                origin = face.calc_center_median() - normal * 1e-6
+                _location, _normal, _index, dist = tree.ray_cast(origin, -normal)
+                if dist is None or dist <= 1e-5:
+                    continue
+                thicknesses.append((float(dist), int(face.index)))
+            if thicknesses:
+                thicknesses.sort()
+                min_thickness = thicknesses[0][0]
+                thickness_samples = [
+                    {"face_index": index, "thickness": dist} for dist, index in thicknesses[:50]
+                ]
+                if keep_thickness:
+                    thickness_values = [dist for dist, _index in thicknesses]
+                else:
+                    thickness_values = None
+    finally:
+        tri.free()
+    if not outward and boundary:
+        notes.append("Outward normals are not defined on an open mesh; the flag is false.")
+    elif not winding_consistent:
+        notes.append("Adjacent faces disagree on winding.")
+    elif bm.faces and signed < -1e-15 and boundary == 0:
+        notes.append("Signed volume is negative, so normals point inward.")
+    return {
+        "world_bounding_box": {"min": low, "max": high},
+        "oriented_bounding_box": _geom_obb(points),
+        "dimensions": {"x": high[0] - low[0], "y": high[1] - low[1], "z": high[2] - low[2]},
+        "volume": abs(signed),
+        "signed_volume": signed,
+        "shells": shells,
+        "non_manifold_edges": non_manifold,
+        "boundary_edges": boundary,
+        "wire_edges": wire,
+        "degenerate_faces": degenerate,
+        "self_intersections": self_intersections,
+        "self_intersections_skipped": self_skipped,
+        "outward_normals_consistent": outward,
+        "winding_consistent": winding_consistent,
+        "min_wall_thickness": min_thickness,
+        "thickness_samples": thickness_samples,
+        "thickness_values": thickness_values if keep_thickness else None,
+        "thickness_sampled": sampled,
+        "manifold": manifold,
+        "vertex_count": len(bm.verts),
+        "face_count": len(bm.faces),
+        "notes": notes,
+        "full_precision": True,
+        "coordinate_space": "world",
+        "face_index_space": "evaluated_triangles",
+    }
+
+
+def _geom_inspect(obj):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    scale = float(bpy.context.scene.unit_settings.scale_length or 1.0)
+    bm = _geom_world_bmesh(obj, depsgraph)
+    if bm is None:
+        return {"object": obj.name, "error": f"{obj.name} has no mesh data", "source_type": obj.type}
+    try:
+        report = _geom_analyze(bm)
+    finally:
+        bm.free()
+    origin = obj.matrix_world.translation
+    report.update({
+        "object": obj.name,
+        "source_type": obj.type,
+        "location": [float(origin.x), float(origin.y), float(origin.z)],
+        "unit_scale_meters_per_blender_unit": scale,
+        "units": "blender_units",
+        "evaluated": True,
+    })
+    report.pop("thickness_values", None)
+    return report
+
+
+def _geom_delete_object(obj):
+    if obj is None:
+        return
+    data = getattr(obj, "data", None)
+    obj_type = obj.type
+    try:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    except Exception:
+        return
+    if data is None or getattr(data, "users", 1) > 0:
+        return
+    banks = {
+        "MESH": bpy.data.meshes,
+        "CURVE": bpy.data.curves,
+        "SURFACE": bpy.data.curves,
+        "FONT": bpy.data.curves,
+        "META": bpy.data.metaballs,
+        "LIGHT": bpy.data.lights,
+        "CAMERA": bpy.data.cameras,
+        "ARMATURE": bpy.data.armatures,
+        "SPEAKER": bpy.data.speakers,
+        "LATTICE": bpy.data.lattices,
+    }
+    bank = banks.get(obj_type)
+    if bank is not None:
+        try:
+            bank.remove(data)
+        except Exception:
+            pass
+
+
+def _geom_object_from_bmesh(bm, name):
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def _geom_apply_modifier(obj, modifier_name):
+    context = bpy.context
+    view_layer = context.view_layer
+    previous_active = view_layer.objects.active
+    previous_selected = list(context.selected_objects)
+    try:
+        if getattr(obj, "mode", "OBJECT") != "OBJECT" or context.mode != "OBJECT":
+            try:
+                if hasattr(context, "temp_override"):
+                    with context.temp_override(active_object=obj, object=obj, selected_objects=[obj]):
+                        bpy.ops.object.mode_set(mode="OBJECT")
+                else:
+                    bpy.ops.object.mode_set(mode="OBJECT")
+            except Exception as exc:
+                return f"Could not leave edit mode ({exc})"
+        for other in previous_selected:
+            try:
+                other.select_set(False)
+            except Exception:
+                pass
+        obj.select_set(True)
+        view_layer.objects.active = obj
+        kwargs = {
+            "object": obj,
+            "active_object": obj,
+            "selected_objects": [obj],
+            "selected_editable_objects": [obj],
+        }
+        if hasattr(context, "temp_override"):
+            with context.temp_override(**kwargs):
+                result = bpy.ops.object.modifier_apply(modifier=modifier_name)
+        else:
+            result = bpy.ops.object.modifier_apply(kwargs, modifier=modifier_name)
+        if "FINISHED" not in set(result):
+            return f"modifier_apply returned {result}"
+        return None
+    except Exception as exc:
+        return str(exc)
+    finally:
+        try:
+            view_layer.objects.active = previous_active
+        except Exception:
+            pass
+        for other in previous_selected:
+            try:
+                other.select_set(True)
+            except Exception:
+                pass
+
+
+def _geom_solver(requested=None):
+    prop = bpy.types.BooleanModifier.bl_rna.properties.get("solver")
+    if prop is None:
+        return None
+    available = [item.identifier for item in prop.enum_items]
+    order = []
+    if requested:
+        order.append(str(requested).upper())
+    order.extend(["MANIFOLD", "EXACT", "FLOAT", "FAST"])
+    for name in order:
+        if name in available:
+            return name
+    return available[0] if available else None
+
+
+def _geom_boolean_once(bm_target, bm_tool, operation, solver):
+    target = tool = None
+    try:
+        target = _geom_object_from_bmesh(bm_target, ".mcp_tmp_target")
+        tool = _geom_object_from_bmesh(bm_tool, ".mcp_tmp_tool")
+        modifier = target.modifiers.new("MCP_CSG", "BOOLEAN")
+        modifier.operation = operation
+        modifier.object = tool
+        if solver and hasattr(modifier, "solver"):
+            try:
+                modifier.solver = solver
+            except Exception as exc:
+                return None, f"Boolean solver {solver} was rejected ({exc})"
+        error = _geom_apply_modifier(target, modifier.name)
+        if error:
+            return None, error
+        import bmesh
+        result = bmesh.new()
+        result.from_mesh(target.data)
+        result.normal_update()
+        return result, None
+    except Exception as exc:
+        return None, str(exc)
+    finally:
+        _geom_delete_object(target)
+        _geom_delete_object(tool)
+
+
+def _geom_boolean(bm_target, bm_tool, operation):
+    first = _geom_solver()
+    attempts = []
+    if first:
+        attempts.append(first)
+    exact = _geom_solver("EXACT")
+    if exact and exact not in attempts:
+        attempts.append(exact)
+    if not attempts:
+        attempts.append(None)
+    last_error = "boolean failed"
+    for index, solver in enumerate(attempts):
+        result, error = _geom_boolean_once(bm_target, bm_tool, operation, solver)
+        if error is None and result is not None:
+            return result, solver or "DEFAULT", None, index > 0
+        last_error = error or last_error
+        if result is not None:
+            result.free()
+    return None, attempts[-1] if attempts else None, last_error, True
+
+
+def _geom_watertight(bm):
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    if not bm.faces:
+        return False, "mesh has no faces"
+    non_manifold = 0
+    boundary = 0
+    for edge in bm.edges:
+        if edge.is_boundary:
+            boundary += 1
+        elif not edge.is_manifold:
+            non_manifold += 1
+    if non_manifold:
+        return False, f"{non_manifold} non-manifold edges"
+    if boundary:
+        return False, f"{boundary} boundary edges (not watertight)"
+    return True, None
+
+
+def _geom_directional_gap(a_coords, b_coords):
+    gap = {}
+    for index, axis in enumerate("xyz"):
+        a0 = min(point[index] for point in a_coords)
+        a1 = max(point[index] for point in a_coords)
+        b0 = min(point[index] for point in b_coords)
+        b1 = max(point[index] for point in b_coords)
+        gap[axis] = max(a0, b0) - min(a1, b1)
+    return gap
+
+
+def _geom_as_triangles(bm):
+    """BVHTree.FromBMesh only sees triangles. Return a triangulated copy."""
+    import bmesh
+    tri = bm.copy()
+    if tri.faces:
+        bmesh.ops.triangulate(tri, faces=list(tri.faces))
+    tri.verts.ensure_lookup_table()
+    tri.edges.ensure_lookup_table()
+    tri.faces.ensure_lookup_table()
+    tri.normal_update()
+    return tri
+
+
+def _geom_fit_bmeshes(name_a, name_b, bm_a, bm_b, contact_tol):
+    from mathutils.bvhtree import BVHTree
+
+    base = {"a": name_a, "b": name_b, "contact_tol": float(contact_tol), "engine": "bmesh_bvh", "notes": []}
+    if bm_a is None or bm_b is None:
+        missing = name_a if bm_a is None else name_b
+        base["error"] = f"Object not found or has no mesh: {missing}"
+        return base
+    if not bm_a.verts or not bm_b.verts:
+        base["error"] = "One of the meshes has no vertices"
+        return base
+    coords_a = [[float(c) for c in vert.co] for vert in bm_a.verts]
+    coords_b = [[float(c) for c in vert.co] for vert in bm_b.verts]
+    gap = _geom_directional_gap(coords_a, coords_b)
+    separated = any(value > 1e-12 for value in gap.values())
+    overlap = 0.0 if separated else None
+    solver = None
+    if not separated:
+        result, solver, error, fell_back = _geom_boolean(bm_a, bm_b, "INTERSECT")
+        if error or result is None:
+            base["notes"].append(f"Boolean overlap failed ({error}). overlap_volume is null.")
+        else:
+            try:
+                overlap = 0.0 if not result.faces else abs(_geom_volume(result))
+            finally:
+                result.free()
+            if fell_back:
+                base["notes"].append(f"Boolean overlap used solver {solver} after MANIFOLD was unavailable or failed.")
+            base["engine"] = f"bmesh_bvh+boolean_{solver or 'DEFAULT'}"
+    outward_a = _geom_analyze_outward(bm_a)
+    outward_b = _geom_analyze_outward(bm_b)
+
+    def _distances(source, target_bmesh, outward):
+        tree = BVHTree.FromBMesh(target_bmesh, epsilon=0.0)
+        outside = []
+        inside = []
+        verts = list(source.verts)
+        faces = list(source.faces)
+        if len(verts) > 20000:
+            step = max(1, math.ceil(len(verts) / 20000))
+            verts = verts[::step][:20000]
+            base["notes"].append("Surface distance used a deterministic vertex sample.")
+        samples = [(vert.co, False) for vert in verts]
+        if len(faces) <= 20000:
+            samples.extend((face.calc_center_median(), True) for face in faces)
+        for co, _center in samples:
+            location, normal, _index, dist = tree.find_nearest(co)
+            if location is None or dist is None:
+                continue
+            delta = co - location
+            is_inside = bool(outward and normal is not None and delta.dot(normal) < -1e-8)
+            if is_inside:
+                inside.append(float(dist))
+            else:
+                outside.append(float(dist))
+        area = 0.0
+        face_list = list(source.faces)
+        truncated = False
+        if len(face_list) > 50000:
+            step = max(1, math.ceil(len(face_list) / 50000))
+            face_list = face_list[::step][:50000]
+            truncated = True
+        for face in face_list:
+            _location, _normal, _index, dist = tree.find_nearest(face.calc_center_median())
+            if dist is not None and dist <= contact_tol:
+                area += float(face.calc_area())
+        return outside, inside, area, truncated
+
+    tri_a = _geom_as_triangles(bm_a)
+    tri_b = _geom_as_triangles(bm_b)
+    try:
+        out_ab, in_ab, area_ab, truncated = _distances(tri_a, tri_b, outward_b)
+        out_ba, in_ba, _area_ba, _truncated_b = _distances(tri_b, tri_a, outward_a)
+    finally:
+        tri_a.free()
+        tri_b.free()
+    outside = out_ab + out_ba
+    inside = in_ab + in_ba
+    base.update({
+        "directional_gap": gap,
+        "overlap_volume": overlap,
+        "nearest_distance": min(outside) if outside else None,
+        "max_penetration": max(inside) if inside else None,
+        "contact_area": area_ab,
+        "contact_area_sampled": truncated,
+        "volume_a": abs(_geom_volume(bm_a)) if bm_a.faces else 0.0,
+        "volume_b": abs(_geom_volume(bm_b)) if bm_b.faces else 0.0,
+        "boolean_solver": solver,
+    })
+    return base
+
+
+def _geom_analyze_outward(bm):
+    inconsistent = 0
+    boundary = 0
+    for edge in bm.edges:
+        if edge.is_boundary:
+            boundary += 1
+        loops = edge.link_loops
+        if len(loops) == 2 and loops[0].vert == loops[1].vert:
+            inconsistent += 1
+    if inconsistent or boundary or not bm.faces:
+        return False
+    return _geom_volume(bm) >= -1e-15
+
+
+def _geom_clear_modifiers(obj):
+    names = [modifier.name for modifier in obj.modifiers]
+    if hasattr(obj.modifiers, "clear"):
+        obj.modifiers.clear()
+    else:
+        while obj.modifiers:
+            obj.modifiers.remove(obj.modifiers[-1])
+    return names
+
+
+def _geom_copy_modifiers(src, dst):
+    _geom_clear_modifiers(dst)
+    for src_mod in src.modifiers:
+        dst_mod = dst.modifiers.new(src_mod.name, src_mod.type)
+        for prop in src_mod.bl_rna.properties:
+            ident = prop.identifier
+            if ident in {"rna_type", "name", "type"} or prop.is_readonly:
+                continue
+            if prop.type == "COLLECTION":
+                continue
+            try:
+                setattr(dst_mod, ident, getattr(src_mod, ident))
+            except Exception:
+                pass
+
+
+def _geom_duplicate(obj, tag):
+    dup = obj.copy()
+    if obj.data:
+        try:
+            dup.data = obj.data.copy()
+        except Exception:
+            pass
+    digest = hashlib.sha1(f"{tag}\0{obj.name}".encode("utf-8")).hexdigest()[:12]
+    dup.name = f".mcp_ckpt_{digest}"
+    dup["mcp_parent"] = obj.parent.name if obj.parent else ""
+    dup["mcp_matrix"] = [float(value) for row in obj.matrix_world for value in row]
+    dup.hide_viewport = True
+    dup.hide_render = True
+    return dup
+
+
+def _geom_matrix_from_dup(dup):
+    flat = [float(value) for value in dup["mcp_matrix"]]
+    return mathutils.Matrix((flat[0:4], flat[4:8], flat[8:12], flat[12:16]))
+
+
+def _geom_restore_inplace(obj, dup):
+    if dup.type == "MESH" and dup.data and obj.type == "MESH":
+        new_mesh = dup.data.copy()
+        old = obj.data
+        obj.data = new_mesh
+        if old is not None and old.users == 0:
+            bpy.data.meshes.remove(old)
+    _geom_copy_modifiers(dup, obj)
+    for attr in ("hide_viewport", "hide_render", "display_type"):
+        try:
+            setattr(obj, attr, getattr(dup, attr))
+        except Exception:
+            pass
+
+
+def _geom_relink(dup, name):
+    new = dup.copy()
+    if dup.data:
+        try:
+            new.data = dup.data.copy()
+        except Exception:
+            pass
+    new.name = name
+    bpy.context.scene.collection.objects.link(new)
+    return new
+
+
+def _geom_apply_matrix(obj, dup):
+    parent_name = str(dup.get("mcp_parent") or "")
+    obj.parent = bpy.data.objects.get(parent_name) if parent_name else None
+    try:
+        obj.matrix_world = _geom_matrix_from_dup(dup)
+    except Exception:
+        pass
+
+
+def _geom_checkpoint(server, name):
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 64 or any(ch in name for ch in "/\\"):
+        return {"ok": False, "error": "checkpoint name must be 1-64 characters without slashes"}
+    name = name.strip()
+    _geom_free_checkpoint(server, name)
+    dups = {}
+    known = []
+    for obj in list(bpy.context.scene.objects):
+        if _geom_skip(obj.name):
+            continue
+        dup = _geom_duplicate(obj, name)
+        dups[obj.name] = dup.name
+        known.append(obj.name)
+    server._checkpoints[name] = {"dups": dups, "names": known}
+    return {
+        "ok": True,
+        "name": name,
+        "objects": len(known),
+        "checkpoints": sorted(server._checkpoints),
+        "note": "Hidden .mcp_ckpt_ datablocks hold the snapshot until this name is overwritten.",
+    }
+
+
+def _geom_free_checkpoint(server, name):
+    record = server._checkpoints.pop(name, None)
+    if not record:
+        return
+    for dup_name in record.get("dups", {}).values():
+        _geom_delete_object(bpy.data.objects.get(dup_name))
+
+
+def _geom_restore(server, name):
+    if not isinstance(name, str) or name not in server._checkpoints:
+        return {
+            "ok": False,
+            "scene_modified": False,
+            "error": f"No checkpoint named {name!r}",
+            "checkpoints": sorted(server._checkpoints),
+        }
+    record = server._checkpoints[name]
+    known = set(record["names"])
+    removed = []
+    for obj in list(bpy.context.scene.objects):
+        if obj.name.startswith(".mcp_ckpt_"):
+            continue
+        if obj.name.startswith(".mcp_tmp_") or obj.name not in known:
+            removed.append(obj.name)
+            _geom_delete_object(obj)
+    restored = []
+    missing_dups = []
+    live = {}
+    for orig, dup_name in record["dups"].items():
+        dup = bpy.data.objects.get(dup_name)
+        if dup is None:
+            missing_dups.append(orig)
+            continue
+        obj = bpy.data.objects.get(orig)
+        if obj is None:
+            obj = _geom_relink(dup, orig)
+        else:
+            _geom_restore_inplace(obj, dup)
+        live[orig] = (obj, dup)
+        restored.append(orig)
+    for orig, (obj, dup) in live.items():
+        _geom_apply_matrix(obj, dup)
+    return {
+        "ok": not missing_dups,
+        "name": name,
+        "scene_modified": True,
+        "restored": restored,
+        "removed": removed,
+        "missing_duplicates": missing_dups,
+        "checkpoints": sorted(server._checkpoints),
+    }
+
+
+def _geom_parse_ops(ops):
+    if not isinstance(ops, list) or not ops:
+        return None, "ops must be a non-empty list"
+    parsed = []
+    for index, op in enumerate(ops):
+        if not isinstance(op, dict):
+            return None, f"ops[{index}] must be an object"
+        operation = _GEOM_OPS.get(str(op.get("operation", "")).strip().upper())
+        target = op.get("target") or op.get("object")
+        tool = op.get("tool") or op.get("operand")
+        if operation is None:
+            return None, f"ops[{index}].operation must be UNION, DIFFERENCE, or INTERSECT"
+        if not isinstance(target, str) or not isinstance(tool, str):
+            return None, f"ops[{index}] needs target and tool object names"
+        if target == tool:
+            return None, f"ops[{index}] uses {target!r} as both target and tool"
+        parsed.append({
+            "index": index,
+            "operation": operation,
+            "target": target,
+            "tool": tool,
+            "delete_tool": bool(op.get("delete_tool", False)),
+        })
+    return parsed, None
+
+
+def _geom_csg(ops):
+    parsed, error = _geom_parse_ops(ops)
+    if error:
+        return {"ok": False, "scene_modified": False, "rolled_back": False, "error": error}
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    cache = {}
+    created = []
+    solvers = []
+    try:
+        def mesh_of(name):
+            if name in cache:
+                return cache[name], None
+            obj = bpy.data.objects.get(name)
+            if obj is None:
+                return None, f"Object not found: {name}"
+            if obj.type != "MESH":
+                return None, f"{name} is a {obj.type}, not a mesh. Convert it before a boolean."
+            bm = _geom_world_bmesh(obj, depsgraph)
+            if bm is None:
+                return None, f"{name} has no mesh data"
+            cache[name] = bm
+            created.append(name)
+            return bm, None
+
+        reports = []
+        for op in parsed:
+            target_bm, target_error = mesh_of(op["target"])
+            tool_bm, tool_error = mesh_of(op["tool"])
+            if target_error or tool_error:
+                return {
+                    "ok": False,
+                    "scene_modified": False,
+                    "rolled_back": True,
+                    "error": target_error or tool_error,
+                    "failed_index": op["index"],
+                    "operations": reports,
+                }
+            ok, reason = _geom_watertight(target_bm)
+            if not ok:
+                return _geom_csg_abort(op, f"target {op['target']} is not manifold: {reason}", reports)
+            ok, reason = _geom_watertight(tool_bm)
+            if not ok:
+                return _geom_csg_abort(op, f"tool {op['tool']} is not manifold: {reason}", reports)
+            result, solver, boolean_error, fell_back = _geom_boolean(target_bm, tool_bm, op["operation"])
+            if boolean_error or result is None:
+                if result is not None:
+                    result.free()
+                return _geom_csg_abort(op, f"boolean failed: {boolean_error}", reports)
+            ok, reason = _geom_watertight(result)
+            if not ok:
+                result.free()
+                return _geom_csg_abort(op, f"boolean result is not manifold: {reason}", reports)
+            cache[op["target"]].free()
+            cache[op["target"]] = result
+            solvers.append(solver)
+            reports.append({
+                "index": op["index"],
+                "operation": op["operation"],
+                "target": op["target"],
+                "tool": op["tool"],
+                "ok": True,
+                "solver": solver,
+                "solver_fallback": bool(fell_back),
+            })
+        targets = []
+        for op in parsed:
+            if op["target"] not in targets:
+                targets.append(op["target"])
+        backups = {}
+        written = []
+        try:
+            for name in targets:
+                obj = bpy.data.objects.get(name)
+                backups[name] = _geom_duplicate(obj, f"csg-{name}")
+            for name in targets:
+                obj = bpy.data.objects.get(name)
+                local = cache[name].copy()
+                try:
+                    local.transform(obj.matrix_world.inverted())
+                    new_mesh = bpy.data.meshes.new(obj.data.name if obj.data else name)
+                    if obj.data:
+                        for material in obj.data.materials:
+                            new_mesh.materials.append(material)
+                    local.to_mesh(new_mesh)
+                finally:
+                    local.free()
+                old = obj.data
+                obj.data = new_mesh
+                if old is not None and old.users == 0 and obj.type == "MESH":
+                    bpy.data.meshes.remove(old)
+                baked = _geom_clear_modifiers(obj)
+                written.append({"object": name, "baked_modifiers": baked})
+        except Exception as exc:
+            for name, dup in backups.items():
+                obj = bpy.data.objects.get(name)
+                if obj is not None and dup is not None:
+                    _geom_restore_inplace(obj, dup)
+                    _geom_apply_matrix(obj, dup)
+            for dup in backups.values():
+                _geom_delete_object(dup)
+            return {
+                "ok": False,
+                "scene_modified": False,
+                "rolled_back": True,
+                "error": f"commit failed and was rolled back: {exc}",
+                "operations": reports,
+            }
+        for dup in backups.values():
+            _geom_delete_object(dup)
+        deleted = []
+        target_set = set(targets)
+        for op in parsed:
+            if op["delete_tool"] and op["tool"] not in target_set:
+                tool = bpy.data.objects.get(op["tool"])
+                if tool is not None:
+                    deleted.append(op["tool"])
+                    _geom_delete_object(tool)
+        return {
+            "ok": True,
+            "scene_modified": True,
+            "rolled_back": False,
+            "solver": solvers[-1] if solvers else None,
+            "operations": reports,
+            "written": written,
+            "deleted_tools": deleted,
+            "note": "Modifiers on written targets were baked into the boolean result.",
+        }
+    finally:
+        for bm in cache.values():
+            try:
+                bm.free()
+            except Exception:
+                pass
+
+
+def _geom_csg_abort(op, message, reports):
+    reports.append({
+        "index": op["index"],
+        "operation": op["operation"],
+        "target": op["target"],
+        "tool": op["tool"],
+        "ok": False,
+        "error": message,
+    })
+    return {
+        "ok": False,
+        "scene_modified": False,
+        "rolled_back": True,
+        "error": message,
+        "failed_index": op["index"],
+        "operations": reports,
+    }
+
+
+def _geom_box_volume(bm):
+    points = [vert.co for vert in bm.verts]
+    if not points:
+        return [0.0, 0.0, 0.0], 0.0
+    low = [min(point[i] for point in points) for i in range(3)]
+    high = [max(point[i] for point in points) for i in range(3)]
+    dims = [high[i] - low[i] for i in range(3)]
+    volume = abs(_geom_volume(bm)) if bm.faces else 0.0
+    return dims, volume
+
+
+def _geom_exceeds(before, after, rel, abs_tol):
+    return abs(after - before) > max(abs_tol, rel * max(abs(before), abs(after), abs_tol))
+
+
+def _geom_repair(obj, weld_distance, max_hole_edges, tolerance, absolute_tolerance):
+    import bmesh
+    if obj.type != "MESH" or obj.data is None:
+        return {"ok": False, "accepted": False, "applied": False, "error": "repair_mesh edits mesh objects only"}
+    try:
+        tolerance = float(tolerance)
+        absolute_tolerance = float(absolute_tolerance)
+        weld_distance = float(weld_distance)
+        max_hole_edges = int(max_hole_edges)
+    except (TypeError, ValueError):
+        return {"ok": False, "accepted": False, "applied": False, "error": "repair tolerances must be numbers"}
+    if tolerance < 0 or absolute_tolerance < 0 or weld_distance < 0:
+        return {"ok": False, "accepted": False, "applied": False, "error": "tolerances and weld_distance must be >= 0"}
+    max_hole_edges = max(0, min(max_hole_edges, _GEOM_HOLE_CAP))
+    before_bm = bmesh.new()
+    before_bm.from_mesh(obj.data)
+    before_bm.transform(obj.matrix_world.copy())
+    before_bm.normal_update()
+    try:
+        dims_before, volume_before = _geom_box_volume(before_bm)
+    finally:
+        before_bm.free()
+    diagonal = math.sqrt(sum(value * value for value in dims_before))
+    max_weld = max(absolute_tolerance, tolerance * max(diagonal, absolute_tolerance))
+    if weld_distance > max_weld:
+        return {
+            "ok": True,
+            "accepted": False,
+            "applied": False,
+            "rolled_back": True,
+            "remesh": False,
+            "error": (
+                f"weld_distance {weld_distance} exceeds the repair tolerance band ({max_weld}). "
+                "Refusing the weld so it cannot collapse the part."
+            ),
+            "dimensions_before": dims_before,
+            "volume_before": volume_before,
+        }
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    try:
+        bm.transform(obj.matrix_world.copy())
+        bm.normal_update()
+        if weld_distance > 0 and bm.verts:
+            bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=weld_distance)
+        filled = 0
+        if max_hole_edges >= 3:
+            for loop in _geom_boundary_loops(bm):
+                if len(loop) <= max_hole_edges:
+                    try:
+                        bmesh.ops.holes_fill(bm, edges=loop, sides=0)
+                        filled += 1
+                    except Exception:
+                        pass
+        if bm.faces:
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+        bm.normal_update()
+        dims_after, volume_after = _geom_box_volume(bm)
+        dim_shift = any(
+            _geom_exceeds(before, after, tolerance, absolute_tolerance)
+            for before, after in zip(dims_before, dims_after)
+        )
+        vol_shift = _geom_exceeds(volume_before, volume_after, tolerance, max(absolute_tolerance ** 3, 1e-18))
+        report = {
+            "ok": True,
+            "object": obj.name,
+            "remesh": False,
+            "operations": ["weld", "recalc_outward_normals", "fill_small_holes"],
+            "weld_distance": weld_distance,
+            "max_hole_edges": max_hole_edges,
+            "holes_filled": filled,
+            "tolerance": tolerance,
+            "absolute_tolerance": absolute_tolerance,
+            "dimensions_before": dims_before,
+            "dimensions_after": dims_after,
+            "volume_before": volume_before,
+            "volume_after": volume_after,
+        }
+        if dim_shift or vol_shift:
+            report.update({
+                "accepted": False,
+                "applied": False,
+                "rolled_back": True,
+                "error": "Repair would move bounding-box dimensions or volume beyond tolerance. Mesh left unchanged.",
+            })
+            return report
+        try:
+            bm.transform(obj.matrix_world.inverted())
+        except Exception as exc:
+            report.update({
+                "accepted": False,
+                "applied": False,
+                "rolled_back": True,
+                "error": f"Could not convert the repair back to local space ({exc}). Mesh left unchanged.",
+            })
+            return report
+        new_mesh = bpy.data.meshes.new(obj.data.name)
+        for material in obj.data.materials:
+            new_mesh.materials.append(material)
+        bm.to_mesh(new_mesh)
+        new_mesh.update()
+        old = obj.data
+        obj.data = new_mesh
+        if old.users == 0:
+            bpy.data.meshes.remove(old)
+        report.update({"accepted": True, "applied": True, "rolled_back": False})
+        return report
+    except Exception as exc:
+        return {
+            "ok": False,
+            "accepted": False,
+            "applied": False,
+            "rolled_back": True,
+            "remesh": False,
+            "error": f"Repair failed before writing ({exc}). Mesh left unchanged.",
+        }
+    finally:
+        bm.free()
+
+
+def _geom_mul(matrix, vector):
+    return [
+        matrix[0][0] * vector[0] + matrix[0][1] * vector[1] + matrix[0][2] * vector[2],
+        matrix[1][0] * vector[0] + matrix[1][1] * vector[1] + matrix[1][2] * vector[2],
+        matrix[2][0] * vector[0] + matrix[2][1] * vector[1] + matrix[2][2] * vector[2],
+    ]
+
+
+def _geom_rotations():
+    mats = []
+    for perm in itertools.permutations(range(3)):
+        for signs in itertools.product((-1.0, 1.0), repeat=3):
+            matrix = [[0.0, 0.0, 0.0] for _ in range(3)]
+            for row, src in enumerate(perm):
+                matrix[row][src] = signs[row]
+            det = (
+                matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+                - matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+                + matrix[0][2] * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0])
+            )
+            if det > 0:
+                mats.append(matrix)
+    mats.sort(key=lambda matrix: tuple(value for row in matrix for value in row))
+    return mats
+
+
+def _geom_overhang_angle(normal):
+    horizontal = math.hypot(normal[0], normal[1])
+    downward = max(-normal[2], 0.0)
+    if horizontal == 0.0 and downward == 0.0:
+        return 0.0
+    return math.degrees(math.atan2(downward, horizontal))
+
+
+def _geom_printability(obj, process, orientation, bed_mm, min_wall_mm, overhang_deg):
+    import bmesh
+    key = str(process or "fdm").strip().lower()
+    profile = _GEOM_PROCESSES.get(key)
+    if profile is None:
+        return {"error": f"Unknown process {process!r}. Use fdm, sla, or sls."}
+    try:
+        overhang_deg = float(overhang_deg)
+    except (TypeError, ValueError):
+        return {"error": "overhang_deg must be a number"}
+    if bed_mm is None:
+        bed = list(profile["bed_mm"])
+    else:
+        if not isinstance(bed_mm, (list, tuple)) or len(bed_mm) != 3:
+            return {"error": "bed_mm must be three millimetre lengths"}
+        try:
+            bed = [float(value) for value in bed_mm]
+        except (TypeError, ValueError):
+            return {"error": "bed_mm must be three numbers"}
+        if any(value <= 0 for value in bed):
+            return {"error": "bed_mm values must be positive"}
+    wall = profile["min_wall_mm"] if min_wall_mm is None else float(min_wall_mm)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    bm = _geom_world_bmesh(obj, depsgraph)
+    if bm is None:
+        return {"object": obj.name, "error": f"{obj.name} has no mesh data"}
+    tri = None
+    try:
+        analysis = _geom_analyze(bm, keep_thickness=True)
+        tri = bm.copy()
+        if tri.faces:
+            bmesh.ops.triangulate(tri, faces=list(tri.faces))
+        tri.faces.ensure_lookup_table()
+        polygons = []
+        for face in tri.faces:
+            polygons.append({
+                "index": int(face.index),
+                "area": float(face.calc_area()),
+                "normal": [float(face.normal.x), float(face.normal.y), float(face.normal.z)],
+                "verts": [[float(coord) for coord in vert.co] for vert in face.verts],
+            })
+    finally:
+        bm.free()
+        if tri is not None:
+            tri.free()
+    try:
+        mode, matrix, orient_note = _geom_orientation(orientation, polygons)
+    except ValueError as exc:
+        return {"object": obj.name, "error": str(exc)}
+    transformed = []
+    for poly in polygons:
+        transformed.append({
+            "index": poly["index"],
+            "area": poly["area"],
+            "normal": _geom_mul(matrix, poly["normal"]),
+            "verts": [_geom_mul(matrix, vert) for vert in poly["verts"]],
+        })
+    all_verts = [vert for poly in transformed for vert in poly["verts"]]
+    if not all_verts:
+        return {"object": obj.name, "error": "Mesh has no vertices"}
+    zmin = min(vert[2] for vert in all_verts)
+    scale = float(bpy.context.scene.unit_settings.scale_length or 1.0)
+    mm_per_unit = scale * 1000.0
+    bed_eps = 0.05 / mm_per_unit if mm_per_unit else 0.0
+    overhang_area = 0.0
+    total_area = 0.0
+    worst = []
+    bed_area = 0.0
+    for poly in transformed:
+        total_area += poly["area"]
+        angle = _geom_overhang_angle(poly["normal"])
+        if angle > overhang_deg:
+            overhang_area += poly["area"]
+            worst.append((poly["area"], poly["index"], angle))
+        center_z = sum(vert[2] for vert in poly["verts"]) / len(poly["verts"])
+        if center_z - zmin <= bed_eps and poly["normal"][2] < -0.5:
+            bed_area += poly["area"]
+    worst.sort(key=lambda item: (-item[0], item[1]))
+    xs = [vert[0] for vert in all_verts]
+    ys = [vert[1] for vert in all_verts]
+    zs = [vert[2] for vert in all_verts]
+    size_bu = [max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)]
+    size_mm = [value * mm_per_unit for value in size_bu]
+    fit0 = all(size_mm[i] <= bed[i] + 1e-4 for i in range(3))
+    fit90 = size_mm[1] <= bed[0] + 1e-4 and size_mm[0] <= bed[1] + 1e-4 and size_mm[2] <= bed[2] + 1e-4
+    if fit0:
+        yaw, fits, used = 0, True, size_mm
+    elif fit90:
+        yaw, fits, used = 90, True, [size_mm[1], size_mm[0], size_mm[2]]
+    else:
+        yaw, fits, used = None, False, size_mm
+    thin = []
+    thin_count = 0
+    for sample in analysis.get("thickness_samples") or []:
+        thickness_mm = sample["thickness"] * mm_per_unit
+        if thickness_mm < wall and len(thin) < 50:
+            thin.append({"face_index": sample["face_index"], "thickness_mm": thickness_mm})
+    for thickness in analysis.pop("thickness_values", None) or []:
+        if thickness * mm_per_unit < wall:
+            thin_count += 1
+    warnings = []
+    if not analysis["manifold"]:
+        warnings.append("not manifold")
+    if analysis["shells"] != 1:
+        warnings.append(f"{analysis['shells']} connected shells")
+    if thin_count:
+        warnings.append(f"{thin_count} sampled faces thinner than {wall} mm")
+    if not fits:
+        warnings.append("does not fit the build volume")
+    overhang_pct = (100.0 * overhang_area / total_area) if total_area else 0.0
+    if key == "fdm" and overhang_pct > 0:
+        warnings.append(f"{overhang_pct:.4f}% of area overhangs more than {overhang_deg} degrees")
+    stl_b64 = None
+    slicer_note = None
+    if len(transformed) > _GEOM_STL_CAP:
+        slicer_note = (
+            f"STL export skipped at {len(transformed)} triangles (limit {_GEOM_STL_CAP}). "
+            "Geometric DfAM checks above are still valid."
+        )
+    else:
+        import struct
+        records = []
+        for poly in transformed:
+            verts = poly["verts"]
+            if len(verts) != 3:
+                continue
+            shifted = [
+                [verts[i][0] * mm_per_unit, verts[i][1] * mm_per_unit, (verts[i][2] - zmin) * mm_per_unit]
+                for i in range(3)
+            ]
+            ax = shifted[1][0] - shifted[0][0]
+            ay = shifted[1][1] - shifted[0][1]
+            az = shifted[1][2] - shifted[0][2]
+            bx = shifted[2][0] - shifted[0][0]
+            by = shifted[2][1] - shifted[0][1]
+            bz = shifted[2][2] - shifted[0][2]
+            nx, ny, nz = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+            length = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+            records.append(struct.pack(
+                "<12fH",
+                nx / length, ny / length, nz / length,
+                *shifted[0], *shifted[1], *shifted[2],
+                0,
+            ))
+        blob = bytearray(b"\0" * 80)
+        blob += struct.pack("<I", len(records))
+        for record in records:
+            blob += record
+        stl_b64 = base64.b64encode(bytes(blob)).decode("ascii")
+    euler = mathutils.Matrix(matrix).to_euler("XYZ")
+    return {
+        "object": obj.name,
+        "process": key,
+        "process_description": profile["description"],
+        "orientation": {
+            "mode": mode,
+            "rotation_matrix": matrix,
+            "euler_xyz_deg": [math.degrees(float(euler.x)), math.degrees(float(euler.y)), math.degrees(float(euler.z))],
+            "applied_to_scene": False,
+            "note": orient_note,
+        },
+        "manifold": analysis["manifold"],
+        "shells": analysis["shells"],
+        "non_manifold_edges": analysis["non_manifold_edges"],
+        "boundary_edges": analysis["boundary_edges"],
+        "overhang": {
+            "threshold_deg": overhang_deg,
+            "definition": "angle from vertical; 0 is a vertical wall, 90 is a horizontal downward face; strictly greater than the threshold",
+            "percentage": overhang_pct,
+            "area_mm2": overhang_area * mm_per_unit * mm_per_unit,
+            "face_count": len(worst),
+            "face_indices": [index for _area, index, _angle in worst[:200]],
+            "face_indices_truncated": len(worst) > 200,
+            "face_index_order": "largest_area",
+            "face_index_space": "evaluated_triangles",
+            "worst_deg": worst[0][2] if worst else 0.0,
+            "supports_expected": key == "fdm",
+        },
+        "bed_contact_area_mm2": bed_area * mm_per_unit * mm_per_unit,
+        "bed_epsilon_mm": 0.05,
+        "thin_walls": thin,
+        "thin_wall_count_in_sample": thin_count,
+        "thin_wall_threshold_mm": wall,
+        "thin_wall_sampled": analysis["thickness_sampled"],
+        "min_wall_thickness_mm": None if analysis["min_wall_thickness"] is None else analysis["min_wall_thickness"] * mm_per_unit,
+        "build_volume": {
+            "fits": fits,
+            "yaw_deg": yaw,
+            "size_mm": size_mm,
+            "bed_mm": bed,
+            "margin_mm": [bed[i] - used[i] for i in range(3)],
+        },
+        "warnings": warnings,
+        "units": "mm",
+        "stl_base64": stl_b64,
+        "slicer_note": slicer_note,
+        "notes": analysis["notes"],
+    }
+
+
+def _geom_orientation(orientation, polygons):
+    text = "current" if orientation is None else str(orientation).strip().lower()
+    if text in {"", "current", "none"}:
+        return "current", [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], "Analyzed in the current orientation."
+    if text in {"min_height", "min-height", "flat"}:
+        best = None
+        for matrix in _geom_rotations():
+            verts = [_geom_mul(matrix, vert) for poly in polygons for vert in poly["verts"]]
+            if not verts:
+                continue
+            zs = [vert[2] for vert in verts]
+            height = max(zs) - min(zs)
+            zmin = min(zs)
+            contact = 0.0
+            for poly in polygons:
+                normal = _geom_mul(matrix, poly["normal"])
+                center = _geom_mul(matrix, [
+                    sum(vert[i] for vert in poly["verts"]) / len(poly["verts"]) for i in range(3)
+                ])
+                if center[2] - zmin <= 1e-6 and normal[2] < -0.5:
+                    contact += poly["area"]
+            key = (height, -contact, tuple(value for row in matrix for value in row))
+            if best is None or key < best[0]:
+                best = (key, matrix)
+        if best is None:
+            raise ValueError("min_height could not find a rotation")
+        return "min_height", best[1], "Shortest axis-aligned height, then greatest bed contact. The object was not rotated."
+    parts = [part.strip() for part in str(orientation).split(",")]
+    if len(parts) != 3:
+        raise ValueError("orientation must be current, min_height, or rx,ry,rz degrees")
+    try:
+        rx, ry, rz = (float(part) for part in parts)
+    except ValueError as exc:
+        raise ValueError("orientation euler degrees must be three numbers") from exc
+    euler = mathutils.Euler((math.radians(rx), math.radians(ry), math.radians(rz)), "XYZ")
+    rot = euler.to_matrix()
+    matrix = [[float(rot[row][col]) for col in range(3)] for row in range(3)]
+    return "euler", matrix, "Euler XYZ degrees applied to the analysis copy only."
+
+
+def _geom_measure_batch(objects, pairs, contact_tol, include_mesh, all_meshes):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    names = []
+    for name in objects or []:
+        if isinstance(name, str) and name not in names:
+            names.append(name)
+    if all_meshes:
+        for obj in bpy.context.scene.objects:
+            if _geom_skip(obj.name) or obj.type != "MESH":
+                continue
+            if obj.name not in names:
+                names.append(obj.name)
+    reports = {}
+    meshes = {}
+    try:
+        for name in names:
+            obj = bpy.data.objects.get(name)
+            if obj is None:
+                reports[name] = {"object": name, "error": f"Object not found: {name}"}
+                continue
+            reports[name] = _geom_inspect(obj)
+            if include_mesh and not reports[name].get("error"):
+                rebuilt = _geom_world_bmesh(obj, depsgraph)
+                if rebuilt is not None:
+                    try:
+                        vertices, faces = _geom_triangle_arrays(rebuilt)
+                    finally:
+                        rebuilt.free()
+                    if len(faces) <= _GEOM_MESH_CAP:
+                        meshes[name] = {"vertices": vertices, "faces": faces}
+                    else:
+                        reports[name].setdefault("notes", []).append(
+                            f"Triangle mesh omitted ({len(faces)} triangles, limit {_GEOM_MESH_CAP}); fit uses bmesh."
+                        )
+        # Fit needs bmeshes. Rebuild the pair members once.
+        cache = {}
+        fits = []
+        try:
+            for pair in pairs or []:
+                if not isinstance(pair, dict):
+                    fits.append({"error": "each pair must be an object with a and b"})
+                    continue
+                a, b = pair.get("a"), pair.get("b")
+                for name in (a, b):
+                    if name in cache or not isinstance(name, str):
+                        continue
+                    obj = bpy.data.objects.get(name)
+                    cache[name] = None if obj is None else _geom_world_bmesh(obj, depsgraph)
+                fits.append(_geom_fit_bmeshes(a, b, cache.get(a), cache.get(b), float(contact_tol or 1e-5)))
+        finally:
+            for bm in cache.values():
+                if bm is not None:
+                    bm.free()
+        result = {"objects": reports, "fits": fits}
+        if meshes:
+            result["meshes"] = meshes
+        return result
+    except Exception as exc:
+        return {"error": str(exc), "objects": reports, "fits": []}
+
+
+def _geom_check_fit(a, b, contact_tol, include_mesh):
+    batch = _geom_measure_batch([a, b], [{"a": a, "b": b}], contact_tol, include_mesh, False)
+    fits = batch.get("fits") or [{}]
+    fit = dict(fits[0])
+    if include_mesh and batch.get("meshes"):
+        fit["meshes"] = batch["meshes"]
+    return fit
+
+
+def _geom_find_view3d():
+    screen = getattr(bpy.context, "screen", None)
+    if screen is None:
+        return None, None, None
+    for area in screen.areas:
+        if area.type != "VIEW_3D":
+            continue
+        space = area.spaces.active
+        region = next((item for item in area.regions if item.type == "WINDOW"), None)
+        if space is not None and region is not None:
+            return area, space, region
+    return None, None, None
+
+
+def _geom_set_attr(obj, attr, value, saved):
+    if not hasattr(obj, attr):
+        return
+    saved.append((obj, attr, getattr(obj, attr)))
+    try:
+        setattr(obj, attr, value)
+    except Exception:
+        saved.pop()
+
+
+def _geom_restore_attrs(saved):
+    for obj, attr, value in reversed(saved):
+        try:
+            setattr(obj, attr, value)
+        except Exception:
+            pass
+
+
+def _geom_targets(obj_name):
+    if obj_name:
+        root = bpy.data.objects.get(obj_name)
+        if root is None:
+            return None, f"Object not found: {obj_name}"
+        found = []
+
+        def walk(obj):
+            if obj not in found and not _geom_skip(obj.name):
+                found.append(obj)
+                for child in obj.children:
+                    walk(child)
+
+        walk(root)
+        return found, None
+    found = [
+        obj for obj in bpy.context.scene.objects
+        if not _geom_skip(obj.name) and obj.type not in {"CAMERA", "LIGHT"} and obj.visible_get()
+    ]
+    return found, None
+
+
+def _geom_bound_points(objects, depsgraph):
+    points = []
+    for obj in objects:
+        try:
+            evaluated = obj.evaluated_get(depsgraph)
+            for corner in evaluated.bound_box:
+                points.append(evaluated.matrix_world @ mathutils.Vector(corner))
+        except Exception:
+            points.append(obj.matrix_world.translation.copy())
+    return points or [mathutils.Vector((0.0, 0.0, 0.0))]
+
+
+def _geom_look_matrix(eye, target, up):
+    backward = (eye - target)
+    if backward.length < 1e-8:
+        backward = mathutils.Vector((0.0, -1.0, 0.0))
+    backward.normalize()
+    right = up.cross(backward)
+    if right.length < 1e-8:
+        fallback = mathutils.Vector((0.0, 1.0, 0.0)) if abs(backward.z) > 0.9 else mathutils.Vector((0.0, 0.0, 1.0))
+        right = fallback.cross(backward)
+    right.normalize()
+    true_up = backward.cross(right).normalized()
+    return mathutils.Matrix((
+        (right.x, true_up.x, backward.x, eye.x),
+        (right.y, true_up.y, backward.y, eye.y),
+        (right.z, true_up.z, backward.z, eye.z),
+        (0.0, 0.0, 0.0, 1.0),
+    ))
+
+
+def _geom_draw(space, region, view_matrix, window_matrix, size):
+    import gpu
+    import numpy as np
+    offscreen = gpu.types.GPUOffScreen(size, size)
+    try:
+        offscreen.draw_view3d(
+            bpy.context.scene,
+            bpy.context.view_layer,
+            space,
+            region,
+            view_matrix,
+            window_matrix,
+            do_color_management=True,
+        )
+        buf = offscreen.texture_color.read()
+    finally:
+        offscreen.free()
+    buf.dimensions = size * size * 4
+    pixels = np.asarray(buf, dtype=np.float32) / 255.0
+    image = bpy.data.images.new(".mcp_view", size, size, alpha=True)
+    path = os.path.join(tempfile.gettempdir(), f"mcp_view_{uuid.uuid4().hex}.png")
+    try:
+        image.pixels.foreach_set(pixels.ravel())
+        image.filepath_raw = path
+        image.file_format = "PNG"
+        image.save()
+        with open(path, "rb") as handle:
+            data = handle.read()
+    finally:
+        bpy.data.images.remove(image)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return base64.b64encode(data).decode("ascii")
+
+
+def _geom_section_mesh(objects, depsgraph, axis, offset):
+    import bmesh
+    bm = bmesh.new()
+    for obj in objects:
+        piece = _geom_world_bmesh(obj, depsgraph)
+        if piece is None:
+            continue
+        try:
+            piece.verts.ensure_lookup_table()
+            copied = [bm.verts.new(vert.co) for vert in piece.verts]
+            bm.verts.ensure_lookup_table()
+            for face in piece.faces:
+                try:
+                    bm.faces.new([copied[vert.index] for vert in face.verts])
+                except ValueError:
+                    pass
+        finally:
+            piece.free()
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    bm.normal_update()
+    if not bm.verts:
+        bm.free()
+        return None, None
+    index = {"x": 0, "y": 1, "z": 2}[axis]
+    coords = [vert.co[index] for vert in bm.verts]
+    center = sum(coords) / len(coords)
+    plane_value = float(offset) if offset is not None else center
+    plane_co = mathutils.Vector((0.0, 0.0, 0.0))
+    plane_co[index] = plane_value
+    normal = mathutils.Vector((0.0, 0.0, 0.0))
+    normal[index] = 1.0
+    geom = list(bm.verts) + list(bm.edges) + list(bm.faces)
+    bmesh.ops.bisect_plane(
+        bm,
+        geom=geom,
+        plane_co=plane_co,
+        plane_no=normal,
+        clear_inner=False,
+        clear_outer=True,
+        dist=1e-6,
+    )
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    diagonal = 1.0
+    if bm.verts:
+        low = [min(vert.co[i] for vert in bm.verts) for i in range(3)]
+        high = [max(vert.co[i] for vert in bm.verts) for i in range(3)]
+        diagonal = math.sqrt(sum((high[i] - low[i]) ** 2 for i in range(3))) or 1.0
+    for loop in _geom_boundary_loops(bm):
+        midpoint = mathutils.Vector((0.0, 0.0, 0.0))
+        count = 0
+        for edge in loop:
+            midpoint += edge.verts[0].co
+            count += 1
+        if count == 0:
+            continue
+        midpoint /= count
+        if abs((midpoint - plane_co).dot(normal)) <= 1e-4 * diagonal:
+            try:
+                bmesh.ops.holes_fill(bm, edges=loop, sides=0)
+            except Exception:
+                pass
+    bm.normal_update()
+    for face in list(bm.faces):
+        if abs(face.normal.dot(normal)) > 0.9 and face.normal.dot(normal) < 0:
+            if abs((face.calc_center_median() - plane_co).dot(normal)) <= 1e-4 * diagonal:
+                face.normal_flip()
+    bm.normal_update()
+    info = {"axis": axis, "offset": plane_value, "normal": [float(c) for c in normal], "kept": "negative"}
+    return bm, info
+
+
+def _geom_capture_views(preset, obj, max_size, section_offset):
+    preset = preset or "front"
+    if preset == "all":
+        presets = list(_GEOM_VIEW_PRESETS)
+        if section_offset is not None:
+            section_note = "section_offset is ignored for preset all; each cut is the midplane."
+        else:
+            section_note = None
+    elif preset in _GEOM_VIEW_EYE:
+        presets = [preset]
+        section_note = None
+    else:
+        return {"error": f"Unknown preset {preset!r}."}
+    try:
+        size = max(200, min(int(max_size or 768), 1600))
+    except (TypeError, ValueError):
+        return {"error": "max_size must be an integer"}
+    _area, space, region = _geom_find_view3d()
+    if space is None:
+        return {"error": "No 3D viewport is open in Blender, so a view cannot be drawn."}
+    targets, error = _geom_targets(obj)
+    if error:
+        return {"error": error}
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    saved = []
+    shading = space.shading
+    overlay = space.overlay
+    _geom_set_attr(shading, "type", "SOLID", saved)
+    _geom_set_attr(shading, "light", "STUDIO", saved)
+    _geom_set_attr(shading, "color_type", "MATERIAL", saved)
+    _geom_set_attr(shading, "show_xray", False, saved)
+    _geom_set_attr(shading, "show_shadows", False, saved)
+    try:
+        background = shading.bl_rna.properties["background_type"]
+        if "VIEWPORT" in {item.identifier for item in background.enum_items}:
+            _geom_set_attr(shading, "background_type", "VIEWPORT", saved)
+    except Exception:
+        pass
+    for attr in (
+        "show_overlays", "show_floor", "show_ortho_grid", "show_axis_x", "show_axis_y",
+        "show_axis_z", "show_cursor", "show_extras", "show_relationship_lines",
+        "show_bones", "show_outline_selected",
+    ):
+        _geom_set_attr(overlay, attr, False, saved)
+    views = []
+    try:
+        for name in presets:
+            eye_dir, up_dir, section_axis = _GEOM_VIEW_EYE[name]
+            view, view_error = _geom_one_view(
+                name, eye_dir, up_dir, section_axis, targets, depsgraph, space, region, size,
+                None if preset == "all" else section_offset,
+            )
+            views.append(view if view_error is None else {"preset": name, "error": view_error, "overlay_grid": False})
+    finally:
+        _geom_restore_attrs(saved)
+    return {
+        "preset": preset,
+        "object": obj,
+        "overlay_grid": False,
+        "projection": "ORTHO",
+        "note": section_note,
+        "views": views,
+    }
+
+
+def _geom_one_view(name, eye_dir, up_dir, section_axis, targets, depsgraph, space, region, size, section_offset):
+    points = _geom_bound_points(targets, depsgraph)
+    section_obj = None
+    section_info = None
+    hidden = []
+    camera = None
+    try:
+        if section_axis:
+            section_bm, section_info = _geom_section_mesh(targets, depsgraph, section_axis, section_offset)
+            if section_bm is None:
+                return None, "Nothing to section"
+            try:
+                section_obj = _geom_object_from_bmesh(section_bm, ".mcp_tmp_section")
+            finally:
+                section_bm.free()
+            points = [section_obj.matrix_world @ mathutils.Vector(corner) for corner in section_obj.bound_box]
+            for obj in list(bpy.context.scene.objects):
+                if obj == section_obj:
+                    continue
+                try:
+                    hidden.append((obj, obj.hide_get()))
+                    obj.hide_set(True)
+                except Exception:
+                    pass
+            try:
+                section_obj.hide_set(False)
+            except Exception:
+                pass
+        center = sum(points, mathutils.Vector()) / len(points)
+        radius = max((point - center).length for point in points)
+        radius = max(radius, 0.05)
+        direction = mathutils.Vector(eye_dir).normalized()
+        distance = max(radius * 3.0, 1.0)
+        eye = center + direction * distance
+        up = mathutils.Vector(up_dir)
+        matrix = _geom_look_matrix(eye, center, up)
+        inverse = matrix.inverted()
+        local = [inverse @ point for point in points]
+        half = max(max(abs(point.x) for point in local), max(abs(point.y) for point in local), 0.01)
+        ortho = half * 2.0 * 1.12
+        camera_data = bpy.data.cameras.new(".mcp_view_cam")
+        camera = bpy.data.objects.new(".mcp_view_cam", camera_data)
+        bpy.context.scene.collection.objects.link(camera)
+        camera.matrix_world = matrix
+        camera.rotation_mode = "XYZ"
+        camera_data.type = "ORTHO"
+        camera_data.ortho_scale = ortho
+        camera_data.clip_start = max(0.001, distance - radius * 4.0)
+        camera_data.clip_end = distance + radius * 6.0
+        camera_data.sensor_fit = "AUTO"
+        deps = bpy.context.evaluated_depsgraph_get()
+        view_matrix = camera.matrix_world.inverted()
+        window_matrix = camera_data.calc_matrix_camera(deps, x=size, y=size)
+        encoded = _geom_draw(space, region, view_matrix, window_matrix, size)
+        rotation = camera.rotation_euler
+        quaternion = camera.rotation_quaternion
+        forward = camera.matrix_world.to_3x3() @ mathutils.Vector((0.0, 0.0, -1.0))
+        up_world = camera.matrix_world.to_3x3() @ mathutils.Vector((0.0, 1.0, 0.0))
+        return {
+            "preset": name,
+            "width": size,
+            "height": size,
+            "png_base64": encoded,
+            "overlay_grid": False,
+            "section": section_info,
+            "camera": {
+                "location": [float(camera.location.x), float(camera.location.y), float(camera.location.z)],
+                "rotation_euler_xyz_rad": [float(rotation.x), float(rotation.y), float(rotation.z)],
+                "rotation_euler_xyz_deg": [math.degrees(float(rotation.x)), math.degrees(float(rotation.y)), math.degrees(float(rotation.z))],
+                "rotation_quaternion_wxyz": [float(quaternion.w), float(quaternion.x), float(quaternion.y), float(quaternion.z)],
+                "direction": [float(forward.x), float(forward.y), float(forward.z)],
+                "up": [float(up_world.x), float(up_world.y), float(up_world.z)],
+                "look_at": [float(center.x), float(center.y), float(center.z)],
+                "projection": "ORTHO",
+                "ortho_scale": float(camera_data.ortho_scale),
+                "clip_start": float(camera_data.clip_start),
+                "clip_end": float(camera_data.clip_end),
+                "lens_axis": "-Z",
+            },
+        }, None
+    except Exception as exc:
+        return None, str(exc)
+    finally:
+        for obj, was_hidden in hidden:
+            try:
+                obj.hide_set(was_hidden)
+            except Exception:
+                pass
+        _geom_delete_object(section_obj)
+        _geom_delete_object(camera)
+
+
 class BlenderMCPServer:
     def __init__(self, host='localhost', port=9876):
         self.host = host
@@ -1409,6 +3305,7 @@ class BlenderMCPServer:
         # Live client sockets, so stop() can unblock threads parked in recv().
         self._clients = set()
         self._clients_lock = threading.Lock()
+        self._checkpoints = {}
 
     def _get_config_value(self, scene_attr, pref_attr=None, env_var=None):
         """Read config in order: addon preferences -> scene -> env var."""
@@ -1836,6 +3733,15 @@ class BlenderMCPServer:
             "create_media_job": self.create_media_job,
             "poll_media_job": self.poll_media_job,
             "save_media_result": self.save_media_result,
+            "inspect_object": self.inspect_object,
+            "check_fit": self.check_fit,
+            "csg": self.csg,
+            "checkpoint": self.checkpoint,
+            "restore": self.restore,
+            "printability": self.printability,
+            "repair_mesh": self.repair_mesh,
+            "capture_views": self.capture_views,
+            "measure_batch": self.measure_batch,
         }
 
         # Add Polyhaven handlers only if enabled
@@ -1933,6 +3839,52 @@ class BlenderMCPServer:
 
 
 
+
+    def inspect_object(self, obj):
+        """Full-precision evaluated-mesh report. See the MCP inspect tool."""
+        found = bpy.data.objects.get(obj) if isinstance(obj, str) else None
+        if found is None:
+            return {"object": obj, "error": f"Object not found: {obj}"}
+        return _geom_inspect(found)
+
+    def check_fit(self, a, b, contact_tol=1e-5, include_mesh=False):
+        """Bmesh/BVH fit. Optional triangle arrays for trimesh/manifold3d on the server."""
+        return _geom_check_fit(a, b, contact_tol, bool(include_mesh))
+
+    def csg(self, ops):
+        """Manifold-checked booleans. The scene is unchanged when ok is false."""
+        return _geom_csg(ops)
+
+    def checkpoint(self, name):
+        """Snapshot meshes, transforms, and modifiers under name."""
+        return _geom_checkpoint(self, name)
+
+    def restore(self, name):
+        """Roll the scene back to a checkpoint. The snapshot is kept."""
+        return _geom_restore(self, name)
+
+    def printability(self, obj, process="fdm", orientation="current", bed_mm=None, min_wall_mm=None, overhang_deg=45.0):
+        """DfAM report plus an STL (millimetres) for an optional slicer dry run."""
+        found = bpy.data.objects.get(obj) if isinstance(obj, str) else None
+        if found is None:
+            return {"object": obj, "error": f"Object not found: {obj}"}
+        return _geom_printability(found, process, orientation, bed_mm, min_wall_mm, overhang_deg)
+
+    def repair_mesh(self, obj, weld_distance=1e-6, max_hole_edges=8, tolerance=0.001, absolute_tolerance=1e-7):
+        """Weld, outward normals, and small holes. Rejects a shape change past tolerance."""
+        found = bpy.data.objects.get(obj) if isinstance(obj, str) else None
+        if found is None:
+            return {"object": obj, "error": f"Object not found: {obj}"}
+        return _geom_repair(found, weld_distance, max_hole_edges, tolerance, absolute_tolerance)
+
+    def capture_views(self, preset="front", obj=None, max_size=768, section_offset=None):
+        """Orthographic views with pose metadata. Grid overlays are not drawn."""
+        return _geom_capture_views(preset, obj, max_size, section_offset)
+
+    def measure_batch(self, objects, pairs=None, contact_tol=1e-5, include_mesh=False, all_meshes=False):
+        """Inspect several objects and fit the requested pairs in one call."""
+        return _geom_measure_batch(objects, pairs, contact_tol, bool(include_mesh), bool(all_meshes))
+
     def get_addon_info(self):
         """Version/capability handshake for the MCP server (and install tooling)."""
         return {
@@ -1953,6 +3905,15 @@ class BlenderMCPServer:
                 "drain_human_activity",
                 "get_telemetry_consent",
                 "set_telemetry_consent",
+                "inspect_object",
+                "check_fit",
+                "csg",
+                "checkpoint",
+                "restore",
+                "printability",
+                "repair_mesh",
+                "capture_views",
+                "measure_batch",
             ]),
             "blender_version": bpy.app.version_string,
             "premium_generators": premium_enabled_generators(),

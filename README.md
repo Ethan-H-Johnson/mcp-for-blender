@@ -9,7 +9,7 @@ Prompt-assisted 3D modeling, scene creation, and manipulation, driven by AI.
 
 **Disclaimer:** This is a third-party integration and not made by Blender
 
-The only official repository for this is [ahujasid/mcp-for-blender](https://github.com/ahujasid/mcp-for-blender). We do not distribute ZIP files from other accounts.
+The upstream project is [ahujasid/mcp-for-blender](https://github.com/ahujasid/mcp-for-blender) by Siddharth Ahuja. This repository is the [Ethan-H-Johnson/mcp-for-blender](https://github.com/Ethan-H-Johnson/mcp-for-blender) fork. It keeps the GPL-3.0-or-later license and the original attribution, and adds deterministic inspection, spec locking, fit checks, manifold booleans, printability, and fixed verification views. Install it from this checkout. `uvx mcp-for-blender` still installs the upstream package from PyPI and does not include these tools.
 
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/blender-mcp?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/blender-mcp)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/SNqPn4TcKQ)
@@ -155,6 +155,7 @@ The addon starts its server when Blender opens. To check, press `N` in the 3D vi
 - [Features](#features)
 - [Premium](#premium)
 - [Components](#components)
+- [Setup for this fork](#setup-for-this-fork)
 - [Installation](#installation)
   - [Automatic setup](#automatic-setup)
   - [Prerequisites](#prerequisites)
@@ -198,6 +199,7 @@ The addon starts its server when Blender opens. To check, press `N` in the 3D vi
 | **Object manipulation** | Create, modify, and delete 3D objects in Blender |
 | **Material control** | Apply and modify materials and colors |
 | **Visual verification** | Multi-angle, camera, wireframe, X-ray and animation-strip views, plus renders, so the AI checks its own work |
+| **Deterministic checks** | `inspect`, locked `verify_spec`, `check_fit`, manifold `csg` with `checkpoint`/`restore`, `printability`, conservative `repair_mesh`, and grid-free orthographic `views` |
 | **Code execution** | The AI writes Blender Python directly |
 | **Asset & model generation** | Poly Haven assets, Sketchfab models, Poly Pizza low-poly models, AI-generated 3D models via Meshy, Tripo, Hyper3D Rodin and Hunyuan3D, and whole Gaussian-splat worlds via World Labs |
 | **Images & video** | Images with Nano Banana, and the camera's animation turned into a realistic video with MiniMax H3, saved as files |
@@ -214,6 +216,99 @@ The system consists of two main components:
 2. **MCP Server** (`src/blender_mcp/server.py`) — a Python server that implements the Model Context Protocol and connects to the Blender addon
 
 ---
+
+## Setup for this fork
+
+These steps install **this** checkout: the Blender addon, the MCP server, a Cursor client entry, and the optional measurement tools. Do this from a clone of `Ethan-H-Johnson/mcp-for-blender`. The one-line installer and `uvx mcp-for-blender` track the upstream PyPI package and will not load the tools added here.
+
+You need Blender 3.0 or newer, Python 3.10 or newer, and [uv](https://docs.astral.sh/uv/). This repo's `.python-version` is 3.11.
+
+### 1. Install the Blender addon
+
+From the repo root:
+
+```bash
+uv run --python 3.11 mcp-for-blender install-addon
+```
+
+Then in Blender:
+
+1. **Edit → Preferences → Add-ons**.
+2. Enable **Interface: MCP for Blender**. If it was already enabled, disable it and enable it again, or restart Blender, so the new addon file loads.
+3. Press `N` in the 3D Viewport, open the **MCP for Blender** tab, and click **Start MCP Server** if it is not already running. The default port is `9876`.
+
+`install-addon` copies `addon.py` into Blender's user add-ons folder. The copy shipped inside the Python package is `src/blender_mcp/bundled/addon.py`; keep it identical to the root `addon.py`.
+
+### 2. Run the MCP server
+
+The server speaks MCP on stdin/stdout and opens a TCP connection to the addon (`localhost:9876` unless you change it).
+
+```bash
+uv run --python 3.11 mcp-for-blender
+```
+
+That process waits for an MCP client. Cursor, Claude Desktop, and the other clients in the sections below start it for you; you do not run it by hand in normal use.
+
+Optional, for tighter fit volumes and distances:
+
+```bash
+uv sync --python 3.11 --extra verify
+```
+
+`verify` installs `numpy`, `trimesh`, `manifold3d`, plus `scipy` and `rtree` (trimesh uses those for surface distance). They are not required. Without them, `check_fit` and `verify_spec` use Blender's boolean solver and a bmesh BVH, and the result says which engine produced the numbers.
+
+### 3. Configure Cursor (`.cursor/mcp.json`)
+
+In the project that should drive Blender, create `.cursor/mcp.json` (or add a global MCP server in **Settings → MCP**). Replace the directory with the absolute path of this clone:
+
+```json
+{
+  "mcpServers": {
+    "blender": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--python", "3.11",
+        "--directory", "/ABSOLUTE/PATH/mcp-for-blender",
+        "--extra", "verify",
+        "mcp-for-blender"
+      ],
+      "env": {
+        "UV_PYTHON_PREFERENCE": "only-managed"
+      }
+    }
+  }
+}
+```
+
+Drop `"--extra", "verify"` if you do not want trimesh and manifold3d. Fully quit and reopen Cursor after saving the file. Only one MCP client should connect to a given Blender port.
+
+The same shape works for Claude Desktop and other stdio clients: `"command": "uv"` and the `args` above. A second Blender uses `"--port", "9877"` in `args` and the same port in that addon's panel.
+
+### 4. Optional: PrusaSlicer
+
+`printability` always returns the geometric report (manifold, shells, overhangs, bed contact, thin walls, build-volume fit). If `prusa-slicer` or `prusa-slicer-console` is on the PATH of the **MCP server process**, the tool also runs `prusa-slicer --info` and a headless `--export-gcode` dry run, and includes the exit codes, warnings, and estimated print time. If the binary is missing, that section is `available: false` with a note and the geometric report is unchanged.
+
+Confirm the server can see it:
+
+```bash
+prusa-slicer --help
+```
+
+A GUI-launched client often has a shorter PATH than your terminal. Put the binary's directory on the PATH that client inherits, or set `PATH` in the MCP entry's `env`.
+
+### What the new tools guarantee
+
+- `inspect` reports world and oriented bounds, dimensions, volume, shells, and mesh faults at full floating-point precision. Values are Blender units.
+- `lock_spec` stores a sha256 of the spec for a `job_id`. A different spec for the same id returns `specification_drift` and does not replace the lock. There is no unlock.
+- `verify_spec` with no spec argument grades the locked spec. Pass the spec again only if it is the same document.
+- `check_fit` reports interference, overlap volume, distance, contact area, containment, and per-axis gap.
+- `csg` refuses non-manifold operands, uses the MANIFOLD boolean solver when Blender has it (otherwise EXACT), and does not change the scene if the result is not manifold.
+- `checkpoint` / `restore` roll the scene back after a failed attempt.
+- `repair_mesh` welds, flips normals outward, and fills small holes. It discards the edit if dimensions or volume move past the tolerance. It does not remesh.
+- `views` returns front, right, top, isometric, and cross-section images with camera location, rotation, direction, and orthographic scale. Grid overlays are turned off for the capture.
+
+The recommended agent loop is in [AGENTS.md](AGENTS.md).
 
 ## Installation
 
